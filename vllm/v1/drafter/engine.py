@@ -223,15 +223,20 @@ class DrafterEngine:
 
         if info.target_model and name(a.target_model) != name(info.target_model):
             return (
-                f"engine serves a {info.method} head for {info.target_model}, "
-                f"not for {a.target_model}"
+                f"engine serves a {info.method} drafter"
+                f"{' and a scorer' if info.scorer else ''} for "
+                f"{info.target_model}, not for {a.target_model}"
             )
         if a.num_speculative_tokens != runner.k:
             return f"engine drafts {runner.k} tokens, not {a.num_speculative_tokens}"
         if a.adaptive_verification and not config.adaptive_verification:
             return "engine was not started with adaptive verification"
-        if bool(a.hidden_layers) != (info.hidden_layers is not None):
-            return f"a {info.method} drafter reads hidden states, a draft model none"
+        if bool(a.hidden_layers) != info.reads_hidden_states:
+            return (
+                "engine reads hidden states"
+                if info.reads_hidden_states
+                else "engine reads no hidden states"
+            )
         if a.hidden_layers:
             if a.dtype not in HIDDEN_DTYPES:
                 return f"unsupported hidden state dtype {a.dtype}"
@@ -240,10 +245,21 @@ class DrafterEngine:
                     f"engine reads hidden states {runner.target_hidden_size} wide, "
                     f"not {a.hidden_size}"
                 )
-            if info.hidden_layers and tuple(a.hidden_layers) != info.hidden_layers:
+            # The drafter's layers, then the scorer's.
+            sent = tuple(a.hidden_layers)
+            num_drafter = len(sent) - len(info.scorer_hidden_layers)
+            drafter, scorer = sent[:num_drafter], sent[num_drafter:]
+            if scorer != info.scorer_hidden_layers:
                 return (
-                    f"engine reads the target's layers {info.hidden_layers}, "
-                    f"not {tuple(a.hidden_layers)}"
+                    f"engine's scorer reads the target's layers "
+                    f"{info.scorer_hidden_layers}, sent last, not {scorer}"
+                )
+            # None: the drafter reads none. (): the target's own choice.
+            named = info.hidden_layers
+            if bool(drafter) != (named is not None) or (named and drafter != named):
+                return (
+                    f"engine's drafter reads the target's layers "
+                    f"{info.hidden_layers}, not {drafter}"
                 )
         # A step is drafted in one round, so the widest one must fit.
         if not self.scheduler.fits(a.max_num_seqs, a.max_num_batched_tokens):
@@ -389,11 +405,11 @@ class DrafterEngine:
     def _prefill(self, client: Client, prefixes: dict[int, list[int]]) -> None:
         """Compute the KV of tokens the target will not replay, before the
         sessions' first step. No reply."""
-        if self.runner.method != "draft_model":
+        if self.runner.method != "draft_model" or self.runner.scorer is not None:
             raise RuntimeError(
                 f"client {client.id} starts a session past position 0 (a "
-                f"prefix cache hit on the target); a {self.runner.method} head "
-                "cannot rebuild its KV without the target's hidden states"
+                "prefix cache hit on the target); a head or a scorer cannot "
+                "rebuild its KV without the target's hidden states"
             )
         rows = [client.sessions[session] for session in prefixes]
         self.counters.num_prefix_tokens += self.runner.prefill(
@@ -483,14 +499,17 @@ class DrafterEngine:
 
     def info(self) -> DrafterInfo:
         runner, config = self.runner, self.config
-        is_head = runner.hidden_layers is not None
+        # A head and a scorer are bound to their target.
+        bound = runner.hidden_layers is not None or runner.scorer is not None
         return DrafterInfo(
             method=runner.method,
             model=config.model,
-            target_model=(config.target_model or "") if is_head else "",
+            target_model=(config.target_model or "") if bound else "",
             num_speculative_tokens=runner.k,
             hidden_layers=runner.hidden_layers,
             adaptive_verification=config.adaptive_verification,
+            scorer=config.scorer or "",
+            scorer_hidden_layers=runner.scorer_hidden_layers,
         )
 
     def status(self) -> Status:

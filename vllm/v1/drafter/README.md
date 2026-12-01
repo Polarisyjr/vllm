@@ -54,6 +54,44 @@ adaptive verification: it weighs the confidences, so it does not verify padding
 goes by the confidences of the step before). Without it padding is verified and
 rejected, which costs tokens, not correctness.
 
+## Scorer
+
+An engine started with `--scorer <checkpoint>` also runs a scorer on every
+round: a small approximate target (a few pruned, distilled layers of
+`--target-model`) that reads the drafts and gives their acceptance
+confidences, which replace the drafter's in the reply. Nothing else changes
+for a target, except that it sends more hidden states: the engine names the
+layers its scorer reads in `DrafterInfo.scorer_hidden_layers`, and a target
+sends them behind the drafter's.
+
+    python -m vllm.v1.drafter.serve --method eagle3 --model <head> --target-model <target> -k 5 \
+        --adaptive-verification --scorer <scorer checkpoint>
+
+The scorer is served as a small model of the target's family (`scorer.py`):
+its layers join the engine's KV cache next to the drafter's, a session's row
+and blocks hold both. A round first writes the keys and values of the step's
+tokens, projected from the target's hidden states, to the KV cache; then the
+pending block of every session, [last sampled token, draft 1 .. draft k-1],
+runs through the model in one pass of k tokens per session (a FULL CUDA graph
+up to the captured sizes); the head is reduced to the log-odds of each draft,
+which the online acceptance estimator turns into a probability and calibrates
+on the target's verdicts. The block's own keys and values lie past the
+verified prefix and are overwritten by the next step, so nothing is rolled
+back.
+
+A checkpoint is written by `export_scorer.py` from a trained student: a stock
+model checkpoint (the adapters of the student folded into the embedding and the
+head), `context/context.safetensors` and `scorer_config.json`. The scorer's
+attention layers must have the KV layout of the drafter's (one KV cache
+group), and like a head it cannot follow a target's prefix cache hits.
+
+Measured with a Qwen3-8B target, an EAGLE-3 head (k = 5, adaptive
+verification) and a 6-layer scorer of width 1792, 64 sessions, on GH200: the
+scorer takes 1.6 ms of a round (0.26 ms keys and values, 1.3 ms block pass and
+head; 0.96 ms at 8 sessions) next to 2.0 ms for the head, and its five layers
+of hidden states add 0.4 ms to the transfer. It runs inside the round, so the
+target waits for it.
+
 ## Vocabulary
 
 | term | meaning |
@@ -75,6 +113,7 @@ rejected, which costs tokens, not correctness.
 | `scheduler.py` | `Scheduler`: pending pool, capacity of a round, policy | `Scheduler` |
 | `sessions.py` | `SessionStore`: rows and KV blocks of live sessions | `KVCacheManager` |
 | `runner.py` | `DraftRunner`: the stock speculator on the GPU | `GPUModelRunner` |
+| `scorer.py` | `TargetScorer`: the optional scorer of a round's drafts, and its context path | |
 | `client.py` | `DrafterClient`: attach / submit / collect / release / detach, `query_status` | |
 | `router.py` | `DrafterRouter`: the same interface over several engines of any kind; keeps a session on the engine it was paired with, cuts a step by engine, merges the replies | |
 | `transport.py` | the NCCL link between a client and an engine, and NCCL's settings for it | |

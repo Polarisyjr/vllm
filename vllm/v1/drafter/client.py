@@ -108,6 +108,7 @@ class DrafterClient:
         # whose hidden states it gets with every step (`use_hidden_layers`).
         self.info: DrafterInfo | None = None
         self.hidden_layers: tuple[int, ...] = ()
+        self._layers_settled = False
         self._linked = False
         self._k = 0
         self._zmq = zmq.Context()
@@ -128,24 +129,33 @@ class DrafterClient:
                 self._zmq, self.endpoint, Query(), ATTACH_TIMEOUT_S
             )
             self.info = status.drafter
-            if self.info.hidden_layers:
-                self.hidden_layers = tuple(self.info.hidden_layers)
+            if self.info.hidden_layers != ():
+                self._set_hidden_layers(self.info.hidden_layers or ())
         return self.info
+
+    def _set_hidden_layers(self, drafter_layers: tuple[int, ...]) -> None:
+        """The drafter's layers, then the scorer's (see DrafterInfo)."""
+        assert self.info is not None
+        self.hidden_layers = tuple(drafter_layers) + tuple(
+            self.info.scorer_hidden_layers
+        )
+        self._layers_settled = True
 
     def use_hidden_layers(self, default: tuple[int, ...]) -> tuple[int, ...]:
         """Settle the layers this engine gets hidden states of: the ones it
-        names, or `default`, the target's own choice, when it leaves that to
-        the target. Returns them; () for an engine that reads none."""
-        info = self.describe()
-        if info.hidden_layers is not None and not info.hidden_layers:
-            self.hidden_layers = tuple(sorted(default))
+        names, or `default`, the target's own choice, when its drafter leaves
+        that to the target. Returns them; () for an engine that reads none."""
+        drafter_layers = self.describe().hidden_layers
+        if drafter_layers == ():
+            drafter_layers = tuple(sorted(default))
+        self._set_hidden_layers(drafter_layers or ())
         return self.hidden_layers
 
     def attach(self, attach: Attach) -> None:
         """Register with the engine and build the tensor link. Blocks until
         the engine is up; raises if the engine refuses."""
-        info = self.describe()
-        if info.hidden_layers is not None and not self.hidden_layers:
+        self.describe()
+        if not self._layers_settled:
             raise RuntimeError(
                 f"drafter engine at {self.endpoint} reads the target's default "
                 "layers: call use_hidden_layers() first"

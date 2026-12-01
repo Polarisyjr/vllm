@@ -22,6 +22,11 @@ def parse_args() -> DrafterConfig:
     p.add_argument("--target-model", help="the target a head was trained for")
     p.add_argument("--num-speculative-tokens", "-k", type=int, required=True)
     p.add_argument("--adaptive-verification", action="store_true")
+    p.add_argument(
+        "--scorer",
+        help="scorer checkpoint: a small approximate --target-model whose "
+        "confidences in the drafts replace the drafter's",
+    )
     p.add_argument("--dtype", default="auto")
     p.add_argument("--attention-backend")
     p.add_argument("--max-cudagraph-capture-size", type=int)

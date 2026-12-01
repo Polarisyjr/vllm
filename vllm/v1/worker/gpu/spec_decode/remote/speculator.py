@@ -84,7 +84,7 @@ class RemoteSpeculator(BaseSpeculator):
         # Whether the target has to export hidden states for its engines,
         # and of which layers (`set_aux_hidden_state_layers`).
         self.needs_hidden_states = any(
-            info.hidden_layers is not None for info in self.drafters.describe()
+            info.reads_hidden_states for info in self.drafters.describe()
         )
         self._hidden_layers: tuple[int, ...] = ()
         # Request slot -> tokens the target holds KV for at the request's
@@ -112,24 +112,30 @@ class RemoteSpeculator(BaseSpeculator):
                 f"verifies {self.num_speculative_steps}"
             )
         elif info.target_model and name(info.target_model) != name(mc.model):
-            why = f"its {info.method} head was trained for {info.target_model}"
+            why = f"it serves {info.target_model}"
         elif spec.enable_adaptive_verification and not info.adaptive_verification:
             why = "it was not started with --adaptive-verification"
         elif (
-            info.hidden_layers is not None
+            info.reads_hidden_states
             and self.vllm_config.cache_config.enable_prefix_caching
         ):
             # On a prefix cache hit the target skips the cached tokens, so the
-            # engine never sees their hidden states and the head has no KV for
-            # them. A draft model recomputes its KV from the token ids.
+            # engine never sees their hidden states and a head or a scorer has
+            # no KV for them. A draft model recomputes its KV from the token
+            # ids.
             why = (
-                f"its {info.method} head cannot follow prefix cache hits; leave "
-                "enable_prefix_caching unset (off with drafter_endpoint)"
+                "what reads the target's hidden states (a head, a scorer) "
+                "cannot follow prefix cache hits; leave enable_prefix_caching "
+                "unset (off with drafter_endpoint)"
             )
         if why:
             raise ValueError(f"Drafter engine at {endpoint} cannot be used: {why}.")
         logger.info(
-            "Drafter engine at %s: %s %s", endpoint, info.method, name(info.model)
+            "Drafter engine at %s: %s %s%s",
+            endpoint,
+            info.method,
+            name(info.model),
+            f", scorer {name(info.scorer)}" if info.scorer else "",
         )
 
     def set_aux_hidden_state_layers(self, model: nn.Module) -> None:

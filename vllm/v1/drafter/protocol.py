@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 ENGINE_RANK = 0
 CLIENT_RANK = 1
 
@@ -78,6 +78,16 @@ class DrafterInfo:
     # Whether it drafts for steps sized by adaptive verification. An engine
     # that cannot estimate confidences answers with ones.
     adaptive_verification: bool
+    # The checkpoint of the engine's scorer, a small approximate target that
+    # gives the confidences in place of the drafter ("": none), and the
+    # layers of the target it reads, explicit. A target sends them behind
+    # the drafter's, also a layer the drafter reads too.
+    scorer: str = ""
+    scorer_hidden_layers: tuple[int, ...] = ()
+
+    @property
+    def reads_hidden_states(self) -> bool:
+        return self.hidden_layers is not None or bool(self.scorer_hidden_layers)
 
 
 @dataclass
@@ -88,7 +98,8 @@ class Attach:
     target_model: str
     num_speculative_tokens: int
     # The hidden states the client sends per token: the target's layers, in
-    # this order, each `hidden_size` wide (filled in by DrafterClient).
+    # this order (the drafter's, then the scorer's), each `hidden_size` wide
+    # (filled in by DrafterClient).
     hidden_size: int
     dtype: str
     # The widest step the client can send: its max_num_seqs sessions and

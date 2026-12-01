@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The GPU half of the drafter engine: one stock speculator, no target model.
+"""The GPU half of the drafter engine: one stock speculator, no target model,
+and optionally a scorer of its drafts.
 
 `DraftRunner` does for a speculator what the model runner does for it inside
 a target engine: it owns the KV cache, the block tables and the input
@@ -11,6 +12,7 @@ themselves (standalone draft model, EAGLE-3, DFlash and DSpark heads) run
 unchanged.
 """
 
+import copy
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,6 +50,7 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.core.kv_cache_utils import get_kv_cache_configs
 from vllm.v1.drafter.config import DrafterConfig
 from vllm.v1.drafter.protocol import StepLayout, packed_step_numel, unpack_step
+from vllm.v1.drafter.scorer import TargetScorer
 from vllm.v1.drafter.sessions import OVERFLOW_ROW, SessionStore
 from vllm.v1.worker.gpu.attn_utils import (
     build_attn_metadata,
@@ -82,7 +85,8 @@ class StepInput:
     # The row of each session of the step (see SessionStore).
     rows: list[int]
     layout: StepLayout
-    # protocol.pack_step, and [num_tokens, num_hidden] for a head.
+    # protocol.pack_step, and [num_tokens, num_hidden] hidden states: the
+    # layers the drafter reads, then the ones the scorer reads.
     step: torch.Tensor
     hidden: torch.Tensor | None = None
     # Tokens to draft per session, at most. Empty: as many as the round may.
@@ -220,16 +224,18 @@ class DraftRunner:
 
     # --------------------------------------------------------------- setup
 
-    def _engine_config(self) -> VllmConfig:
-        """The config of a target engine that would host this speculator."""
+    def _engine_config(self, spec: dict | None = None) -> VllmConfig:
+        """The config of a target engine that would host this speculator, or
+        one with the speculative config `spec`."""
         config = self.config
-        spec: dict = {
-            "method": config.method,
-            "model": config.model,
-            "num_speculative_tokens": self.k,
-        }
-        if config.adaptive_verification:
-            spec["enable_adaptive_verification"] = True
+        if spec is None:
+            spec = {
+                "method": config.method,
+                "model": config.model,
+                "num_speculative_tokens": self.k,
+            }
+            if config.adaptive_verification:
+                spec["enable_adaptive_verification"] = True
         extra: dict = {}
         if config.attention_backend:
             extra["attention_backend"] = config.attention_backend
@@ -246,6 +252,19 @@ class DraftRunner:
             speculative_config=spec,
             **extra,
         ).create_engine_config()
+
+    def _scorer_config(self) -> VllmConfig:
+        """The engine's config with the scorer as its draft model: a scorer
+        is hosted like one. Everything but the speculative config is the
+        engine's own, so the layers of both register in one place."""
+        spec = {
+            "method": "draft_model",
+            "model": self.config.scorer,
+            "num_speculative_tokens": self.k,
+        }
+        scorer_config = copy.copy(self.vllm_config)
+        scorer_config.speculative_config = self._engine_config(spec).speculative_config
+        return scorer_config
 
     def _load_speculator(self) -> _TargetStub:
         cfg, config = self.vllm_config, self.config
@@ -268,6 +287,16 @@ class DraftRunner:
             stub.load_weights(config.target_model)
         self.speculator = init_speculator(cfg, self.device)
         self.speculator.load_model(stub)
+        # After the drafter: the layers it finds new are its own.
+        self.scorer: TargetScorer | None = None
+        if config.scorer:
+            self.scorer = TargetScorer(self._scorer_config(), self.device)
+            self.scorer.load_model(stub)
+        # The target's layers whose hidden states the scorer reads, sent
+        # behind the drafter's.
+        self.scorer_hidden_layers: tuple[int, ...] = (
+            self.scorer.hidden_layers if self.scorer is not None else ()
+        )
         # The target's layers whose hidden states a head reads, as a target
         # that hosts it would pick them: the ones its checkpoint names, or
         # (empty) the target model's default ones.
@@ -346,6 +375,14 @@ class DraftRunner:
             self.input_buffers,
             self.attn_groups,
         )
+        if self.scorer is not None:
+            self.scorer.set_attn(
+                model_state,
+                self.kv_cache_config,
+                self.block_tables,
+                self.input_buffers,
+                self.attn_groups,
+            )
         return cg_support
 
     def _capture_graphs(self, cg_support: Any) -> CUDAGraphMode:
@@ -362,6 +399,8 @@ class DraftRunner:
             piecewise_capture_available=has_compiled_submodule(self.speculator.model),
         )
         self.speculator.init_cudagraph_manager(cudagraph_mode)
+        if self.scorer is not None:
+            self.scorer.init_cudagraph_manager(cudagraph_mode)
         # A drafter that fuses its draft steps into one graph needs one per
         # number of steps a round may run. The speculator captures the numbers
         # that this table names, whatever batch sizes it names them for; it is
@@ -374,6 +413,8 @@ class DraftRunner:
         set_cudagraph_capturing_enabled(True)
         with freeze_gc_for_cudagraph_capture(), graph_capture(device=self.device):
             self.speculator.capture()
+            if self.scorer is not None:
+                self.scorer.capture()
         set_cudagraph_capturing_enabled(False)
         spec.num_speculative_tokens_per_batch_size = None
         torch.cuda.synchronize()
@@ -513,13 +554,17 @@ class DraftRunner:
             max_query_len=max_query_len if cpu.varlen else None,
         )
 
-        last_hidden = aux = None
+        last_hidden = aux = scorer_hidden = None
         if hidden is not None:
             hidden = hidden[:nt]
+            if self.scorer is not None:
+                drafter_hidden = hidden.shape[-1] - self.scorer.num_hidden
+                scorer_hidden = hidden[:, drafter_hidden:]
+                hidden = hidden[:, :drafter_hidden]
             if hidden.shape[-1] > self.target_hidden_size:
                 aux = list(torch.split(hidden, self.target_hidden_size, dim=-1))
                 last_hidden = aux[-1]
-            else:
+            elif hidden.shape[-1] > 0:
                 last_hidden = hidden
         num_sampled, num_rejected = self.num_sampled[:b], self.num_rejected[:b]
         self.round_draft_tokens = int(cpu.draft_tokens.max())
@@ -530,6 +575,8 @@ class DraftRunner:
         else:
             verdict = num_sampled, num_rejected
         self.speculator.observe_verification(idx_mapping, *verdict)
+        if self.scorer is not None:
+            self.scorer.observe_verification(idx_mapping, *verdict)
         drafts = self.speculator.propose(
             input_batch,
             attn_metadata,
@@ -551,6 +598,13 @@ class DraftRunner:
         else:
             confidences = self._ones[:b]
         drafts = drafts[:b]
+        if self.scorer is not None:
+            # Its confidences replace the drafter's. It runs for every round,
+            # drafts or not: it keeps its context from the steps.
+            assert scorer_hidden is not None
+            confidences = self.scorer.score(
+                input_batch, scorer_hidden, drafts, num_rejected, self.last_sampled
+            )
         if self._drafts_vary:
             draft_tokens = async_tensor_h2d(
                 cpu.draft_tokens, device=self.device, dtype=torch.int32
@@ -694,11 +748,12 @@ class DraftRunner:
         """Compute the KV of `prefixes[i]`, the first tokens of the session at
         `rows[i]`, as prompt chunks. Returns the number of tokens.
 
-        Only a draft model can: a head needs the target's hidden states. The
+        Only a draft model without a scorer can: a head and a scorer need
+        the target's hidden states. The
         rows must be reserved for the prefixes. Runs as rounds of its own and
         blocks on a host-to-device copy, outside the engine's scheduling.
         """
-        assert self.method == "draft_model"
+        assert self.method == "draft_model" and self.scorer is None
         todo = [
             (row, tokens, 0)
             for row, tokens in zip(rows, prefixes)

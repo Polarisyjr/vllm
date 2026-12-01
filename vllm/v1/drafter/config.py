@@ -22,6 +22,10 @@ class DrafterConfig:
     target_model: str | None = None
     # Return acceptance confidences for adaptive verification on the target.
     adaptive_verification: bool = False
+    # Scorer checkpoint (see scorer.py): a small approximate `target_model`
+    # that scores every round's drafts; its acceptance confidences replace
+    # the drafter's. The target then also sends the hidden states it reads.
+    scorer: str | None = None
     dtype: str = "auto"
     attention_backend: str | None = None
     max_cudagraph_capture_size: int | None = None
@@ -69,6 +73,8 @@ class DrafterConfig:
             raise ValueError(f"drafter method must be one of {METHODS}")
         if self.method != "draft_model" and self.target_model is None:
             raise ValueError(f"a {self.method} head needs --target-model")
+        if self.scorer and self.target_model is None:
+            raise ValueError("a scorer needs --target-model, the target it scores for")
         if not re.fullmatch(r"cuda:\d+", self.device):
             raise ValueError(f'device must be "cuda:<index>", not {self.device!r}')
         if self.scheduling_policy not in POLICIES:
