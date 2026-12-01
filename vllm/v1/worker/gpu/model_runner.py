@@ -670,6 +670,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             vllm_config=self.vllm_config,
             target_layer_names=target_attn_layer_names,
             additional_attn_cg_support=additional_attn_cg_support,
+            cost_model=getattr(
+                self.speculative_config, "adaptive_verification_cost_model", "profile"
+            ),
+            objective=getattr(
+                self.speculative_config, "adaptive_verification_objective", "step"
+            ),
         )
 
         self.block_tables = BlockTables(
@@ -1969,6 +1975,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if self.adaptive_verification is not None and not dummy_run:
+            self.adaptive_verification.on_forward_start()
 
         connector_kwargs = dict(
             scheduler_output=scheduler_output,

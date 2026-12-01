@@ -553,6 +553,17 @@ class SpeculativeConfig:
     enable_adaptive_verification: bool = False
     """Whether to adaptively size the draft-verification budget from per-request
     confidence. Currently only supported for method="dspark"."""
+    adaptive_verification_cost_model: Literal["online", "profile"] = "online"
+    """How adaptive verification prices a step when it sizes the budget.
+    "online" fits the period of the steps being served to their request count,
+    context, token count and prefill tokens, and falls back to the startup
+    tables until it has seen enough steps (tensor_parallel_size=1 only).
+    "profile" keeps the tables measured at startup, a function of the token
+    count alone."""
+    adaptive_verification_objective: Literal["step", "rate"] = "step"
+    """What the budget maximizes: "step", the expected tokens of the step over
+    its cost, or "rate", the expected tokens minus the cost priced at the
+    throughput of the recent steps (with the online cost model only)."""
 
     drafter_endpoint: str | list[str] | None = None
     """"host:port" of a drafter engine (`python -m vllm.v1.drafter.serve`) that

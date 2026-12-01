@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
-from collections import defaultdict
+import math
+from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING
 
@@ -128,13 +129,183 @@ def build_cost_tables_from_curves(
     return draft_table, verify_table
 
 
+# Token counts (target query tokens of a step) at which the cost of one more
+# token may change.
+_COST_KNOTS = np.array([0, 64, 128, 256, 512, 1024, 2048], dtype=np.float64)
+_NUM_COST_FEATURES = 3 + len(_COST_KNOTS) + 4
+# Samples kept per (request count, tokens per request, prefill size) bucket.
+_BUCKET_SAMPLES = 32
+_REFIT_INTERVAL = 256
+_MIN_FIT_SAMPLES = 128
+# Prefill-mixed samples needed before the model prices such steps.
+_MIN_MIXED_SAMPLES = 32
+# Horizon (in steps) of the long-run rate the "rate" objective prices time at.
+_RATE_DECAY = 1.0 - 1.0 / 256.0
+_MIN_RATE_MS = 500.0
+
+
+class OnlineStepCostModel:
+    """Period of a step, fitted from the steps being served.
+
+    The startup profile prices a step by its total token count alone, on
+    synthetic batches that grow the token count by adding requests at a fixed
+    context. A live step with the same token count but fewer requests or
+    another context costs something else, and the budget only depends on how
+    the cost moves with the budget, which is where that table is least
+    accurate.
+
+    This model prices the whole period of a step, from the start of its
+    forward pass to the start of the next one: verification, sampling, and
+    whatever the target waits for in between, such as the drafts of a drafter
+    in the same process or the reply of a drafter engine. That is the
+    denominator of the throughput the budget maximizes.
+
+        step_ms = a + b*num_reqs + c*context          (what the batch costs anyway)
+                + g(num_tokens)                       (what verifying more costs)
+                + p + q*prefill_tokens                (steps that also prefill)
+                + r*[num_tokens > graph limit]        (steps too large for a CUDA graph)
+
+    with g piecewise linear. The model is linear in its coefficients, so a
+    small least-squares fit on relative error suffices. Samples are kept in a
+    ring per batch shape, so the fit stays balanced across the shapes seen so
+    far instead of collapsing onto the current operating point.
+    """
+
+    def __init__(self) -> None:
+        self._buckets: dict[tuple[int, int, int], deque] = {}
+        self.num_mixed_samples = 0
+        # Largest captured CUDA-graph size: larger steps run without a graph,
+        # which is a jump in cost, not a slope.
+        self.graph_limit = float("inf")
+        self._num_new = 0
+        self.num_samples = 0
+        self.theta: np.ndarray | None = None
+        self.rel_err = float("nan")
+
+    def _features(
+        self,
+        num_reqs: float | np.ndarray,
+        num_tokens: np.ndarray,
+        context: float | np.ndarray,
+        prefill_tokens: float | np.ndarray = 0.0,
+    ) -> np.ndarray:
+        """Design rows; every argument broadcasts against `num_tokens`."""
+        num_tokens = np.asarray(num_tokens, dtype=np.float64)
+        x = np.empty(num_tokens.shape + (_NUM_COST_FEATURES,), dtype=np.float64)
+        prefill = np.asarray(prefill_tokens, dtype=np.float64)
+        mixed = prefill > 0
+        over = num_tokens > self.graph_limit
+        x[..., 0] = 1.0
+        x[..., 1] = np.asarray(num_reqs, dtype=np.float64) / 64.0
+        x[..., 2] = np.asarray(context, dtype=np.float64) / 65536.0
+        np.maximum(num_tokens[..., None] - _COST_KNOTS, 0.0, out=x[..., 3:-4])
+        x[..., 3:-4] /= 256.0
+        x[..., -4] = mixed
+        x[..., -3] = prefill / 1024.0
+        x[..., -2] = over
+        x[..., -1] = over & mixed
+        return x
+
+    def observe(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        context: int,
+        step_ms: float,
+        prefill_tokens: int = 0,
+    ) -> None:
+        """Add one measured step. `num_tokens` counts every target query token
+        (after padding to a captured graph size), `prefill_tokens` the prompt
+        tokens among them, `context` the tokens the requests had computed."""
+        if not (0.0 < step_ms < 1e4) or num_reqs <= 0:
+            return
+        key = (
+            round(2 * math.log2(num_reqs)),
+            (num_tokens - prefill_tokens) // num_reqs,
+            prefill_tokens.bit_length() // 2,
+        )
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            bucket = self._buckets[key] = deque(maxlen=_BUCKET_SAMPLES)
+        bucket.append((num_reqs, num_tokens, context, prefill_tokens, step_ms))
+        self.num_mixed_samples += prefill_tokens > 0
+        self.num_samples += 1
+        self._num_new += 1
+        if self._num_new >= _REFIT_INTERVAL and self.num_samples >= _MIN_FIT_SAMPLES:
+            self._num_new = 0
+            self._refit()
+
+    def _refit(self) -> None:
+        data = np.array(
+            [sample for bucket in self._buckets.values() for sample in bucket],
+            dtype=np.float64,
+        )
+        y = data[:, 4]
+        x = self._features(data[:, 0], data[:, 1], data[:, 2], data[:, 3])
+        # Relative error: only cost ratios between candidate budgets matter.
+        xr = x / y[:, None]
+        ones = np.ones_like(y)
+        theta = self._solve(xr, ones)
+        # One refit without the outliers: a step that ended in an idle engine
+        # or a stall is not what the next step will cost.
+        resid = np.abs(xr @ theta - 1.0)
+        keep = resid <= max(0.15, 3.0 * float(np.median(resid)))
+        if keep.sum() >= _MIN_FIT_SAMPLES // 2 and not keep.all():
+            theta = self._solve(xr[keep], ones[keep])
+            resid = np.abs(xr[keep] @ theta - 1.0)
+        self.theta = theta
+        self.rel_err = float(np.median(resid))
+
+    @staticmethod
+    def _solve(x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        # A light ridge keeps unexcited directions (e.g. the request-count
+        # column while the load is constant) from drifting.
+        gram = x.T @ x
+        gram[np.diag_indices_from(gram)] += (
+            1e-6 * len(y) * (np.trace(gram) / len(gram) + 1e-12)
+        )
+        return np.linalg.solve(gram, x.T @ y)
+
+    @property
+    def ready(self) -> bool:
+        return self.theta is not None
+
+    @property
+    def prices_mixed(self) -> bool:
+        return self.ready and self.num_mixed_samples >= _MIN_MIXED_SAMPLES
+
+    def step_cost(
+        self,
+        num_reqs: int,
+        num_tokens: np.ndarray,
+        context: int,
+        prefill_tokens: int = 0,
+    ) -> np.ndarray:
+        """Predicted period (ms) of a step for each candidate token count."""
+        assert self.theta is not None
+        cost = self._features(num_reqs, num_tokens, context, prefill_tokens) @ (
+            self.theta
+        )
+        # Verifying more never makes a step cheaper; fit noise must not say so.
+        cost = np.maximum.accumulate(cost)
+        return np.maximum(cost, max(float(cost[0]), 1e-3))
+
+
 class AdaptiveVerificationManager:
+    # The online cost model is off unless __init__ turns it on.
+    _cost_model: OnlineStepCostModel | None = None
+    _pad_lut: np.ndarray | None = None
+    _rate_objective = False
+    _log_interval = 0
+
     def __init__(
         self,
         req_states: "RequestState",
         query_start_loc: torch.Tensor,
         num_bonus_tokens: int,
         max_total_logits: int,
+        cost_model: str = "profile",
+        objective: str = "step",
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -180,6 +351,31 @@ class AdaptiveVerificationManager:
         for slot in self._stale_confidences:
             slot.np.fill(1.0)
 
+        # The online cost model times this rank's steps, so the ranks of a TP
+        # group would size their budgets differently: they keep the startup
+        # tables, which are broadcast.
+        if cost_model == "online":
+            if get_tp_group().world_size == 1:
+                self._cost_model = OnlineStepCostModel()
+            else:
+                logger.warning(
+                    "The online adaptive-verification cost model is limited to "
+                    "tensor_parallel_size=1; using the startup cost tables."
+                )
+        # Long-run rate (expected tokens per measured ms) of the "rate"
+        # objective, as decayed sums.
+        self._rate_objective = self._cost_model is not None and objective == "rate"
+        self._rate_tokens = 0.0
+        self._rate_ms = 0.0
+        # Step periods being timed: the batch a budget was sized for, then
+        # [start event, batch] until the next step starts, then [start event,
+        # batch, end event] until the GPU gets there.
+        self._step_meta: tuple[int, int, int, int, float] | None = None
+        self._open_step: list | None = None
+        self._timed_steps: deque[list] = deque()
+        self._log_interval = envs.VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL
+        self._log_acc = np.zeros(6, dtype=np.float64)
+
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         self._pending_resets.append(req_idx)
@@ -192,6 +388,14 @@ class AdaptiveVerificationManager:
         timings to set_initial_cost_curves."""
         max_num_tokens = self.req_states.max_num_batched_tokens
         size = self._cudagraph_limit = capture_sizes[-1] if capture_sizes else 0
+        if capture_sizes and self._cost_model is not None:
+            # Decode graphs pad a step to the next captured size (and nothing
+            # pads past the largest one).
+            self._cost_model.graph_limit = size
+            sizes = np.asarray(capture_sizes)
+            tokens = np.arange(max_num_tokens + 1)
+            idx = np.minimum(np.searchsorted(sizes, tokens), len(sizes) - 1)
+            self._pad_lut = np.where(tokens <= size, sizes[idx], tokens)
         # Also profile beyond the capture limit: real steps run there
         # (piecewise/eager) and linear extrapolation badly underestimates
         # them. These runs double as JIT warmup for the piecewise shapes.
@@ -279,6 +483,41 @@ class AdaptiveVerificationManager:
             write_slot.copy_to_cpu()
             self._copy_events[write_idx].record()
 
+    def on_forward_start(self) -> None:
+        """A step's forward pass is about to be queued: time the step that
+        ends here, and hand the finished periods to the cost model."""
+        if self._cost_model is None:
+            return
+        event = torch.cuda.Event(enable_timing=True)
+        event.record()
+        if self._open_step is not None:
+            self._open_step.append(event)
+            self._timed_steps.append(self._open_step)
+        self._open_step = None
+        if self._step_meta is not None:
+            # Only steps whose budget was sized here are timed.
+            self._open_step = [event, self._step_meta]
+            self._step_meta = None
+        while self._timed_steps and self._timed_steps[0][2].query():
+            start, meta, end = self._timed_steps.popleft()
+            num_reqs, num_tokens, context, prefill_tokens, expected = meta
+            step_ms = start.elapsed_time(end)
+            self._rate_tokens = _RATE_DECAY * self._rate_tokens + expected
+            self._rate_ms = _RATE_DECAY * self._rate_ms + step_ms
+            self._cost_model.observe(
+                num_reqs, num_tokens, context, step_ms, prefill_tokens
+            )
+
+    def _long_run_rate(self) -> float | None:
+        if not self._rate_objective or self._rate_ms < _MIN_RATE_MS:
+            return None
+        return self._rate_tokens / self._rate_ms
+
+    def _padded(self, num_tokens: np.ndarray) -> np.ndarray:
+        if self._pad_lut is None:
+            return num_tokens
+        return self._pad_lut[np.minimum(num_tokens, len(self._pad_lut) - 1)]
+
     def get_num_tokens(
         self,
         num_tokens_per_req: dict[str, int],
@@ -341,13 +580,76 @@ class AdaptiveVerificationManager:
             req_id: int(num_tokens)
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
-        draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
+        model = self._cost_model
+        rate = None
+        if model is not None:
+            # Every decoding request brings one token that is no draft.
+            prefill_tokens = num_non_draft_tokens_total - num_reqs
+            context = int(self.req_states.num_computed_tokens_np[slots].sum())
+            num_tokens = self._padded(
+                num_non_draft_tokens_total + np.arange(max_draft_budget + 1)
+            )
+            rate = self._long_run_rate() if model.ready else None
+            # The step's own ratio needs its absolute cost, which the model
+            # knows for prefill-mixed steps only after seeing some; the rate
+            # objective needs just the cost of the extra tokens.
+            if model.ready and (
+                prefill_tokens == 0 or model.prices_mixed or rate is not None
+            ):
+                costs = model.step_cost(num_reqs, num_tokens, context, prefill_tokens)
+        if rate is None:
+            draft_budget = int(
+                np.argmax(num_tokens_to_estimated_accepted_tokens / costs)
+            )
+        else:
+            draft_budget = int(
+                np.argmax(num_tokens_to_estimated_accepted_tokens - rate * costs)
+            )
+        if model is not None:
+            self._step_meta = (
+                num_reqs,
+                int(num_tokens[draft_budget]),
+                context,
+                prefill_tokens,
+                float(num_tokens_to_estimated_accepted_tokens[draft_budget]),
+            )
+            self._log_step(num_reqs, draft_budget, max_draft_budget, costs)
         self._batch_budget = (
             num_drafts_per_req,
             num_non_draft_tokens_per_req,
             draft_budget,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
+
+    def _log_step(
+        self, num_reqs: int, budget: int, max_budget: int, costs: np.ndarray
+    ) -> None:
+        if not self._log_interval:
+            return
+        acc = self._log_acc
+        acc += (1, num_reqs, budget, max_budget, costs[budget], costs[0])
+        if acc[0] < self._log_interval:
+            return
+        model = self._cost_model
+        assert model is not None
+        logger.info(
+            "Adaptive verification: steps=%d reqs=%.1f drafts/req=%.2f of %.2f "
+            "cost=%.2fms (no drafts: %.2fms) rate=%.3f tok/ms; cost model: "
+            "samples=%d (%d with prefill) ready=%s rel_err=%.3f theta=%s",
+            int(acc[0]),
+            acc[1] / acc[0],
+            acc[2] / max(acc[1], 1.0),
+            acc[3] / max(acc[1], 1.0),
+            acc[4] / acc[0],
+            acc[5] / acc[0],
+            self._rate_tokens / max(self._rate_ms, 1e-9),
+            model.num_samples,
+            model.num_mixed_samples,
+            model.ready,
+            model.rel_err,
+            None if model.theta is None else np.round(model.theta, 3).tolist(),
+        )
+        acc.fill(0.0)
 
     def compact_batch(
         self,
@@ -458,6 +760,8 @@ def maybe_create_adaptive_verification_manager(
     vllm_config: "VllmConfig",
     target_layer_names: set[str] | None = None,
     additional_attn_cg_support: tuple[AttentionCGSupport, str | None] | None = None,
+    cost_model: str = "profile",
+    objective: str = "step",
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -506,4 +810,6 @@ def maybe_create_adaptive_verification_manager(
         query_start_loc,
         num_bonus_tokens,
         max_total_logits=max_total_logits,
+        cost_model=cost_model,
+        objective=objective,
     )
