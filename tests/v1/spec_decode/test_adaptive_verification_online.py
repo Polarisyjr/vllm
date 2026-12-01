@@ -130,3 +130,43 @@ def test_candidate_budgets_are_priced_at_the_captured_graph_size():
     np.testing.assert_array_equal(
         manager._padded(np.array([3, 4, 9, 16, 17])), [4, 4, 16, 16, 17]
     )
+
+
+def test_prefill_mixed_steps_are_priced_once_the_fit_has_seen_them():
+    rng = np.random.default_rng(6)
+    model = OnlineStepCostModel()
+    feed(model, rng, [16, 64], num_samples=300)
+    assert model.ready
+    theta = model.theta
+    for _ in range(32):
+        # Counted, but not in the fit yet.
+        assert not model.prices_mixed and model.theta is theta
+        cost = true_cost(64, 64 + 500 + 100, 64 * 1500) + 3.0 + 5.0
+        model.observe(64, 64 + 500 + 100, 64 * 1500, cost, 500)
+    # Enough of them: fitted at once, not at the next periodic refit.
+    assert model.prices_mixed and model.theta is not theta
+
+
+def test_rate_ignores_the_gap_an_idle_engine_leaves():
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager._rate_tokens = manager._rate_ms = manager._rate_step_ms = 0.0
+
+    def rate():
+        return manager._rate_tokens / manager._rate_ms
+
+    for _ in range(100):
+        manager._count_for_rate(200.0, 10.0, True)
+    busy = rate()
+    assert abs(busy - 20.0) < 1e-9
+    # Half a second of idle engine after a decode step, then five.
+    manager._count_for_rate(200.0, 500.0, True)
+    manager._count_for_rate(200.0, 5000.0, True)
+    assert rate() == busy
+    # A step that prefills may take that long.
+    manager._count_for_rate(200.0, 500.0, False)
+    assert rate() < busy
+    # A lasting change of the period is followed after a few steps.
+    slower = rate()
+    for _ in range(40):
+        manager._count_for_rate(200.0, 150.0, True)
+    assert manager._rate_step_ms > 100.0 and rate() < slower

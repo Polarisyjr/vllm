@@ -145,3 +145,45 @@ def test_budget_shrinks_when_requests_ahead_are_discounted():
     # Policy off, or requests without an SLO: sized as before.
     assert budget(make_manager(need, {"enabled": False})) == plain
     assert budget(make_manager(np.full(8, np.nan), {})) == plain
+
+
+def test_budget_is_sized_in_the_order_the_kernel_admits():
+    # Two lagging requests with poor drafts, two on pace with good ones.
+    manager = make_manager(np.array([3.0, 3.0, 0.0, 0.0]), {})
+    survival = np.cumprod(np.array([[0.5] * 4] * 2 + [[0.9] * 4] * 2), axis=1)
+    valid = np.ones_like(survival, dtype=bool)
+    expected, counted = manager._discounted_scores(np.arange(4), survival, valid, 16)
+    # wl = 2 ranks the lagging requests' first drafts (2 x 0.5) above 0.9 ...
+    assert expected[:4].tolist() == [0.5, 0.5, 0.9, 0.9]
+    # ... and they count for the tokens they are expected to yield, not twice.
+    assert counted[:4].tolist() == [0.5, 0.5, 0.9, 0.9]
+
+
+def test_rate_prices_prefill_steps_the_fit_has_not_seen_as_decode_steps():
+    class Model:
+        ready = True
+        prices_mixed = False
+
+        def step_cost(self, num_reqs, num_tokens, context, prefill_tokens=0):
+            self.prefill_tokens = prefill_tokens
+            return 2.0 + 0.1 * np.arange(len(num_tokens))
+
+    manager = make_manager(np.full(8, np.nan), {})
+    model = manager._cost_model = Model()
+    req_ids = list(manager.req_states.req_id_to_index)
+    k = manager.num_speculative_steps
+    # Seven requests decode; the first one prefills 21 tokens.
+    num_tokens = dict.fromkeys(req_ids, 1 + k) | {"r0": 21}
+    drafts = dict.fromkeys(req_ids[1:], [0] * k)
+
+    # The step's own ratio: the startup tables until the fit prices such steps.
+    manager.get_num_tokens(num_tokens, drafts)
+    assert not hasattr(model, "prefill_tokens")
+    # The rate needs only the cost of the extra tokens: a decode step's.
+    manager._rate_objective = True
+    manager._rate_tokens = manager._rate_ms = 1000.0
+    manager.get_num_tokens(num_tokens, drafts)
+    assert model.prefill_tokens == 0
+    model.prices_mixed = True
+    manager.get_num_tokens(num_tokens, drafts)
+    assert model.prefill_tokens == 20

@@ -245,6 +245,8 @@ _MIN_MIXED_SAMPLES = 32
 # Horizon (in steps) of the long-run rate the "rate" objective prices time at.
 _RATE_DECAY = 1.0 - 1.0 / 256.0
 _MIN_RATE_MS = 500.0
+# A decode step this many usual periods long ended in an idle engine.
+_RATE_GAP_STEPS = 10.0
 
 
 class OnlineStepCostModel:
@@ -277,6 +279,8 @@ class OnlineStepCostModel:
     def __init__(self) -> None:
         self._buckets: dict[tuple[int, int, int], deque] = {}
         self.num_mixed_samples = 0
+        # Whether `theta` was fitted on enough of them.
+        self._fit_mixed = False
         # Largest captured CUDA-graph size: larger steps run without a graph,
         # which is a jump in cost, not a slope.
         self.graph_limit = float("inf")
@@ -334,7 +338,11 @@ class OnlineStepCostModel:
         self.num_mixed_samples += prefill_tokens > 0
         self.num_samples += 1
         self._num_new += 1
-        if self._num_new >= _REFIT_INTERVAL and self.num_samples >= _MIN_FIT_SAMPLES:
+        if self.num_samples >= _MIN_FIT_SAMPLES and (
+            self._num_new >= _REFIT_INTERVAL
+            # Enough prefill-mixed steps have just come in: fit them now.
+            or (prefill_tokens > 0 and self.num_mixed_samples == _MIN_MIXED_SAMPLES)
+        ):
             self._num_new = 0
             self._refit()
 
@@ -358,6 +366,7 @@ class OnlineStepCostModel:
             resid = np.abs(xr[keep] @ theta - 1.0)
         self.theta = theta
         self.rel_err = float(np.median(resid))
+        self._fit_mixed = self.num_mixed_samples >= _MIN_MIXED_SAMPLES
 
     @staticmethod
     def _solve(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -375,7 +384,7 @@ class OnlineStepCostModel:
 
     @property
     def prices_mixed(self) -> bool:
-        return self.ready and self.num_mixed_samples >= _MIN_MIXED_SAMPLES
+        return self.ready and self._fit_mixed
 
     def step_cost(
         self,
@@ -399,6 +408,7 @@ class AdaptiveVerificationManager:
     _cost_model: OnlineStepCostModel | None = None
     _pad_lut: np.ndarray | None = None
     _rate_objective = False
+    _rate_step_ms = 0.0
     _log_interval = 0
     # SLO-aware allocation is off until a request brings an SLO.
     _slo_seen = False
@@ -474,6 +484,8 @@ class AdaptiveVerificationManager:
         self._rate_objective = self._cost_model is not None and objective == "rate"
         self._rate_tokens = 0.0
         self._rate_ms = 0.0
+        # Usual period of a decode step, for telling idle gaps apart.
+        self._rate_step_ms = 0.0
         # Step periods being timed: the batch a budget was sized for, then
         # [start event, batch] until the next step starts, then [start event,
         # batch, end event] until the GPU gets there.
@@ -559,6 +571,7 @@ class AdaptiveVerificationManager:
     ) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         self._pending_resets.append(req_idx)
+        self._slo_stale_len[self._stale_idx].np[req_idx] = prefill_len
         self._confidence_probs[req_idx].fill_(1.0)
         has_slo = slo_tpot_ms is not None and slo_tpot_ms > 0.0
         self._slo_tpot_ms[req_idx] = slo_tpot_ms if has_slo else 0.0
@@ -569,11 +582,11 @@ class AdaptiveVerificationManager:
             self._slo_seen = True
             self._apply_slo_policy()
 
-    def _update_slo_targets(self, slots: np.ndarray, sampling: np.ndarray) -> None:
+    def _update_slo_targets(self, slots: np.ndarray, decoding: np.ndarray) -> None:
         """Refresh the length each request of the step needs to be on pace.
 
-        A request's clock starts when its first sampling step is prepared, so
-        the pace is that of the tokens after the first one, as TPOT is."""
+        A request's clock starts at its first decode step, when its first
+        token is out: its own prefill is not paced, as TPOT does not count it."""
         if self._slo_file is not None:
             if self._slo_step % _SLO_RELOAD_STEPS == 0:
                 self._reload_slo_policy()
@@ -583,10 +596,11 @@ class AdaptiveVerificationManager:
         now = time.perf_counter() * 1e3
         tpot = self._slo_tpot_ms[slots]
         start = self._slo_start_ms[slots]
-        starting = sampling & (tpot > 0.0) & np.isnan(start)
+        starting = decoding & (tpot > 0.0) & np.isnan(start)
         if starting.any():
             start[starting] = now
             self._slo_start_ms[slots[starting]] = now
+            self._slo_start_len[slots[starting]] += 1.0
         end = now + _SLO_LEAD_STEPS * self._slo_step_ms
         with np.errstate(divide="ignore", invalid="ignore"):
             target = (end - start) / tpot + self._slo_start_len[slots]
@@ -621,10 +635,13 @@ class AdaptiveVerificationManager:
             return None
         budget_wd = policy["budget_wd"]
         weight = np.where(ahead, policy["wd"] if budget_wd is None else budget_wd, 1.0)
-        # Lagging requests count 1, not `wl`: their weight orders the
-        # candidates, but must not buy a longer step.
+        # Order candidates as the GPU ranking kernel does (with `wl` and `wd`),
+        # while lagging requests still count 1 (not `wl`) toward the budget so
+        # their priority does not buy a longer step.
+        rank_weight = np.where(lagging, policy["wl"], np.where(ahead, policy["wd"], 1.0))
         weighted = (survival_probability * weight[:, None])[valid]
-        order = np.argsort(-weighted)[:max_draft_budget]
+        rank_score = (survival_probability * rank_weight[:, None])[valid]
+        order = np.argsort(-rank_score)[:max_draft_budget]
         return survival_probability[valid][order], weighted[order]
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
@@ -714,6 +731,9 @@ class AdaptiveVerificationManager:
             self._copy_events[ready_idx].synchronize()
         if self._pending_resets:
             self._stale_confidences[ready_idx].np[self._pending_resets] = 1.0
+            self._slo_stale_len[ready_idx].np[self._pending_resets] = (
+                self.req_states.prefill_len.np[self._pending_resets]
+            )
             self._pending_resets.clear()
         # Last step's copy has landed: budgets read it, this step overwrites the
         # slot they were reading before.
@@ -766,11 +786,24 @@ class AdaptiveVerificationManager:
                 self._slo_step_ms += 0.1 * (step_ms - self._slo_step_ms)
             if self._cost_model is None:
                 continue
-            self._rate_tokens = _RATE_DECAY * self._rate_tokens + expected
-            self._rate_ms = _RATE_DECAY * self._rate_ms + step_ms
+            self._count_for_rate(expected, step_ms, prefill_tokens == 0)
             self._cost_model.observe(
                 num_reqs, num_tokens, context, step_ms, prefill_tokens
             )
+
+    def _count_for_rate(self, expected: float, step_ms: float, decode: bool) -> None:
+        """Add a step to the long-run rate, unless it ended in an idle engine:
+        no step of a second or more, and no decode step far beyond the usual
+        one (which follows a lasting change by 10% a step)."""
+        if step_ms >= 1e3:
+            return
+        if decode:
+            usual = self._rate_step_ms or step_ms
+            self._rate_step_ms = usual + 0.1 * (min(step_ms, 2.0 * usual) - usual)
+            if step_ms > _RATE_GAP_STEPS * usual:
+                return
+        self._rate_tokens = _RATE_DECAY * self._rate_tokens + expected
+        self._rate_ms = _RATE_DECAY * self._rate_ms + step_ms
 
     def _long_run_rate(self) -> float | None:
         if not self._rate_objective or self._rate_ms < _MIN_RATE_MS:
@@ -830,7 +863,11 @@ class AdaptiveVerificationManager:
         # ahead of their SLO are discounted.
         counted_scores = scores
         if self._slo_seen:
-            self._update_slo_targets(slots, sampling)
+            self._update_slo_targets(
+                slots,
+                self.req_states.num_computed_tokens_np[slots]
+                >= self.req_states.prefill_len.np[slots],
+            )
             if self._slo_active:
                 discounted = self._discounted_scores(
                     slots, survival_probability, valid, max_draft_budget
@@ -877,11 +914,17 @@ class AdaptiveVerificationManager:
             table_costs = costs
             # The step's own ratio needs its absolute cost, which the model
             # knows for prefill-mixed steps only after seeing some; the rate
-            # objective needs just the cost of the extra tokens.
+            # objective needs just the cost of the extra tokens, which it takes
+            # from decode steps until then.
             if model.ready and (
                 prefill_tokens == 0 or model.prices_mixed or rate is not None
             ):
-                costs = model.step_cost(num_reqs, num_tokens, context, prefill_tokens)
+                costs = model.step_cost(
+                    num_reqs,
+                    num_tokens,
+                    context,
+                    prefill_tokens if model.prices_mixed else 0,
+                )
         if rate is None:
             draft_budget = int(np.argmax(objective_tokens / costs))
         else:
