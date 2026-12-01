@@ -370,11 +370,15 @@ class AdaptiveVerificationManager:
         # Step periods being timed: the batch a budget was sized for, then
         # [start event, batch] until the next step starts, then [start event,
         # batch, end event] until the GPU gets there.
-        self._step_meta: tuple[int, int, int, int, float] | None = None
+        self._step_meta: tuple | None = None
         self._open_step: list | None = None
         self._timed_steps: deque[list] = deque()
         self._log_interval = envs.VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL
         self._log_acc = np.zeros(6, dtype=np.float64)
+        # Timed decode steps, and what the tables and the model said of them
+        # beforehand: |predicted / measured - 1| of the period, and the ms one
+        # more token costs.
+        self._log_err = np.zeros(5, dtype=np.float64)
 
     def add_request(self, req_idx: int) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
@@ -500,8 +504,17 @@ class AdaptiveVerificationManager:
             self._step_meta = None
         while self._timed_steps and self._timed_steps[0][2].query():
             start, meta, end = self._timed_steps.popleft()
-            num_reqs, num_tokens, context, prefill_tokens, expected = meta
+            num_reqs, num_tokens, context, prefill_tokens, expected, said = meta
             step_ms = start.elapsed_time(end)
+            if said is not None and step_ms < 1e3:
+                table_ms, model_ms, table_slope, model_slope = said
+                self._log_err += (
+                    1,
+                    abs(table_ms / step_ms - 1.0),
+                    abs(model_ms / step_ms - 1.0),
+                    table_slope,
+                    model_slope,
+                )
             self._rate_tokens = _RATE_DECAY * self._rate_tokens + expected
             self._rate_ms = _RATE_DECAY * self._rate_ms + step_ms
             self._cost_model.observe(
@@ -590,6 +603,7 @@ class AdaptiveVerificationManager:
                 num_non_draft_tokens_total + np.arange(max_draft_budget + 1)
             )
             rate = self._long_run_rate() if model.ready else None
+            table_costs = costs
             # The step's own ratio needs its absolute cost, which the model
             # knows for prefill-mixed steps only after seeing some; the rate
             # objective needs just the cost of the extra tokens.
@@ -606,12 +620,25 @@ class AdaptiveVerificationManager:
                 np.argmax(num_tokens_to_estimated_accepted_tokens - rate * costs)
             )
         if model is not None:
+            said = None
+            if self._log_interval and model.ready and prefill_tokens == 0:
+                # For the log: what both said of this step, and of the cost of
+                # one more token (over the next 32). `costs` is the model's.
+                more = min(draft_budget + 32, max_draft_budget)
+                span = max(int(num_tokens[more] - num_tokens[draft_budget]), 1)
+                said = (
+                    float(table_costs[draft_budget]),
+                    float(costs[draft_budget]),
+                    float(table_costs[more] - table_costs[draft_budget]) / span,
+                    float(costs[more] - costs[draft_budget]) / span,
+                )
             self._step_meta = (
                 num_reqs,
                 int(num_tokens[draft_budget]),
                 context,
                 prefill_tokens,
                 float(num_tokens_to_estimated_accepted_tokens[draft_budget]),
+                said,
             )
             self._log_step(num_reqs, draft_budget, max_draft_budget, costs)
         self._batch_budget = (
@@ -635,7 +662,9 @@ class AdaptiveVerificationManager:
         logger.info(
             "Adaptive verification: steps=%d reqs=%.1f drafts/req=%.2f of %.2f "
             "cost=%.2fms (no drafts: %.2fms) rate=%.3f tok/ms; cost model: "
-            "samples=%d (%d with prefill) ready=%s rel_err=%.3f theta=%s",
+            "samples=%d (%d with prefill) ready=%s rel_err=%.3f theta=%s; period "
+            "error over %d decode steps: tables %.1f%% model %.1f%%; ms per "
+            "extra token: tables %.4f model %.4f",
             int(acc[0]),
             acc[1] / acc[0],
             acc[2] / max(acc[1], 1.0),
@@ -648,8 +677,11 @@ class AdaptiveVerificationManager:
             model.ready,
             model.rel_err,
             None if model.theta is None else np.round(model.theta, 3).tolist(),
+            int(self._log_err[0]),
+            *(self._log_err[1:] / max(self._log_err[0], 1.0) * (100, 100, 1, 1)),
         )
         acc.fill(0.0)
+        self._log_err.fill(0.0)
 
     def compact_batch(
         self,

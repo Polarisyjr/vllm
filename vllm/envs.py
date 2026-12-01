@@ -1106,8 +1106,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
     ),
-    # Log the adaptive-verification budget and the state of its online cost
-    # model every this many steps (0 = never).
+    # Log the adaptive-verification budget, the state of its online cost model
+    # and how the cost tables and the model predicted the steps, every this
+    # many steps (0 = never).
     "VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL", "0")
     ),
