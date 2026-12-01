@@ -187,3 +187,60 @@ def test_rate_prices_prefill_steps_the_fit_has_not_seen_as_decode_steps():
     model.prices_mixed = True
     manager.get_num_tokens(num_tokens, drafts)
     assert model.prefill_tokens == 20
+
+
+def test_prefix_only_limits_boost_to_deficit_prefix():
+    # Req 0 needs 2.2 tokens; its first draft (0.8) brings expected to 1.8 < 2.2,
+    # its second (0.64) brings expected to 2.44 >= 2.2, so drafts 2..3 are NOT boosted.
+    confidences = [[0.8, 0.8, 0.8, 0.8], [0.75, 0.75, 0.75, 0.75]]
+    # Full boost (prefix_only=0): req 0 takes all 4 drafts.
+    w_full = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 1.0)
+    assert admitted(confidences, [2.2, 0.0], 4, weights=w_full) == [4, 0]
+    # Prefix-only (prefix_only=1): req 0 boosts only drafts 0..1; req 1 wins draft 0.
+    w_pref = (2.0, 0.5, 10.0, 1.0, 0.0, 0.0, 1.0)
+    assert admitted(confidences, [2.2, 0.0], 4, weights=w_pref) == [2, 2]
+
+
+def test_donor_s_min_protects_high_probability_ahead_tokens():
+    # Req 0 is ahead with high survival [0.9, 0.81, 0.729, 0.6561];
+    # Req 1 is on pace with survival [0.6, 0.36, 0.216, 0.1296].
+    confidences = [[0.9] * 4, [0.6] * 4]
+    # Without donor_s_min (1.0): all of req 0 discounted by 0.5 -> req 1 steals slot 0.
+    w_all = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 1.0)
+    assert admitted(confidences, [-20.0, 0.0], 3, weights=w_all) == [2, 1]
+    # With donor_s_min=0.65: all 4 of req 0 have survival > 0.65 -> fully protected!
+    w_prot = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 0.65)
+    assert admitted(confidences, [-20.0, 0.0], 3, weights=w_prot) == [3, 0]
+
+
+def test_min_s_and_max_need_guardrails():
+    # Hopeless request (need=30 > max_need=20) should not steal from better draft.
+    confidences = [[0.8] * 4, [0.4] * 4]
+    w_guard = (3.0, 0.5, 10.0, 0.0, 20.0, 0.15, 1.0)
+    assert admitted(confidences, [0.0, 30.0], 2, weights=w_guard) == [2, 0]
+    # Rescuable request (need=5 <= 20), but survival 0.1 < min_s=0.15 is not boosted.
+    confidences_low = [[0.5] * 4, [0.1] * 4]
+    assert admitted(confidences_low, [0.0, 5.0], 2, weights=w_guard) == [2, 0]
+
+
+def test_loss_pi_scales_down_when_expected_loss_exceeds_max_loss():
+    # Two lagging requests with weak drafts (0.35), six ahead requests with strong drafts (0.9).
+    need = np.array([4.0, 4.0] + [-20.0] * 6)
+    mgr = make_manager(need, {"wl": 3.0, "wd": 0.4, "max_loss": 0.005, "adapt_lr": 0.2})
+    mgr._stale_confidences = [
+        SimpleNamespace(np=np.array([[0.35] * 4] * 2 + [[0.9] * 4] * 6, dtype=np.float32))
+    ]
+    mgr._slo_ctrl_scale = 1.0
+    for _ in range(12):
+        budget(mgr)
+    assert mgr._slo_ctrl_scale < 0.9
+
+
+def test_queue_guard_backs_off_under_sustained_saturation():
+    need = np.array([3.0] * 4 + [-20.0] * 4)
+    mgr = make_manager(need, {"sat_lo": 0.55, "sat_hi": 0.75})
+    mgr.req_states.max_num_reqs = 8  # all 8 slots pinned every step
+    mgr._slo_sat_ema = 0.80
+    budget(mgr)
+    # At sat_ema > sat_hi (0.75), effective scale drops to 0 and kernel is bypassed.
+    assert not mgr._slo_use_slo_kernel
