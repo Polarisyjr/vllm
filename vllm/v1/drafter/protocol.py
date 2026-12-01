@@ -49,7 +49,7 @@ PROTOCOL_VERSION = 3
 ENGINE_RANK = 0
 CLIENT_RANK = 1
 
-METHODS = ("draft_model", "eagle3", "dflash")
+METHODS = ("draft_model", "eagle3", "dflash", "dspark")
 # Attach.dtype: the dtype of the hidden states a client sends.
 HIDDEN_DTYPES = {
     "bfloat16": torch.bfloat16,

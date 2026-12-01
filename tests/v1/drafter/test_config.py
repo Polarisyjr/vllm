@@ -47,3 +47,17 @@ def test_engine_device():
     assert config("cuda:1").device == "cuda:1"
     with pytest.raises(ValueError, match="cuda:<index>"):
         config("cuda")
+
+
+def test_engine_methods():
+    def config(method, **kwargs):
+        return DrafterConfig(
+            method=method, model="m", num_speculative_tokens=7, **kwargs
+        )
+
+    for head in ("eagle3", "dflash", "dspark"):
+        assert config(head, target_model="t").method == head
+        with pytest.raises(ValueError, match="needs --target-model"):
+            config(head)
+    with pytest.raises(ValueError, match="must be one of"):
+        config("ngram")

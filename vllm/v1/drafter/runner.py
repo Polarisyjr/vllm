@@ -7,7 +7,8 @@ a target engine: it owns the KV cache, the block tables and the input
 buffers, and hands `propose()` an `InputBatch` that describes a target step.
 The step comes from the clients instead of a local forward pass, and a round
 may hold the steps of several clients back to back. The speculators
-themselves (standalone draft model, EAGLE-3 head, DFlash head) run unchanged.
+themselves (standalone draft model, EAGLE-3, DFlash and DSpark heads) run
+unchanged.
 """
 
 import json
@@ -543,8 +544,9 @@ class DraftRunner:
             self.seeds,
             num_speculative_tokens=self.round_draft_tokens,
         )
-        if self.speculator.acceptance_estimator is not None:
-            # In batch order, like the drafts.
+        if self.speculator.enable_adaptive_verification:
+            # Filled by the speculator's estimator or by its own confidence
+            # head (DSpark). In batch order, like the drafts.
             confidences = self.speculator.draft_token_confidence_probs[:b]
         else:
             confidences = self._ones[:b]
