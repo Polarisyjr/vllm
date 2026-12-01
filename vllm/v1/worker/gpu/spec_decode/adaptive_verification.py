@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Adaptive verification for DSpark speculative decoding."""
 
+import json
 import math
+import os
+import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -75,6 +78,106 @@ def _assign_draft_token_budget(
 
 _assign_draft_token_budget_compiled = torch.compile(
     _assign_draft_token_budget, dynamic=True
+)
+
+
+# How adaptive verification treats requests that carry a TPOT SLO
+# (SamplingParams.extra_args["slo_tpot_ms"]). A request is lagging when the
+# one token every step guarantees does not keep it on pace, and ahead when it
+# has produced `margin` tokens more than its SLO asks for.
+SLO_POLICY_DEFAULTS: dict[str, Any] = {
+    # Off: requests are ranked and the budget is sized as without SLOs.
+    "enabled": True,
+    # Ranking: a candidate competes with its survival probability times the
+    # weight of its request, `wl` if lagging and `wd` if ahead.
+    "wl": 2.0,
+    "wd": 0.5,
+    "margin": 10.0,
+    # Budget: candidates of requests ahead count `budget_wd` (default: `wd`)
+    # of their expected token when the budget is sized, so the step gets
+    # shorter; only while at least `budget_gate` of the SLO requests lag.
+    "discount_budget": True,
+    "budget_wd": None,
+    "budget_gate": 0.1,
+}
+# A request's pace is judged this many step periods ahead, about where the
+# step being prepared ends.
+_SLO_LEAD_STEPS = 1.5
+# Steps between two looks at the policy file.
+_SLO_RELOAD_STEPS = 32
+
+
+def resolve_slo_policy(
+    policy: dict[str, Any] | None, base: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """`policy` over `base` (default: the defaults), checked."""
+    resolved = dict(SLO_POLICY_DEFAULTS if base is None else base)
+    policy = policy or {}
+    unknown = sorted(set(policy) - set(SLO_POLICY_DEFAULTS))
+    if unknown:
+        raise ValueError(
+            f"Unknown adaptive-verification SLO policy keys {unknown}; the keys "
+            f"are {sorted(SLO_POLICY_DEFAULTS)}."
+        )
+    resolved.update(policy)
+    for key in ("enabled", "discount_budget"):
+        if not isinstance(resolved[key], bool):
+            raise ValueError(f"SLO policy: {key} must be true or false.")
+    for key in ("wl", "wd", "margin", "budget_gate"):
+        resolved[key] = float(resolved[key])
+    if resolved["budget_wd"] is not None:
+        resolved["budget_wd"] = float(resolved["budget_wd"])
+    if resolved["wl"] < 1.0 or not 0.0 < resolved["wd"] <= 1.0:
+        raise ValueError("SLO policy: wl must be >= 1 and wd in (0, 1].")
+    if resolved["budget_wd"] is not None and not 0.0 < resolved["budget_wd"] <= 1.0:
+        raise ValueError("SLO policy: budget_wd must be in (0, 1].")
+    if resolved["margin"] < 0.0 or not 0.0 <= resolved["budget_gate"] <= 1.0:
+        raise ValueError("SLO policy: margin must be >= 0, budget_gate in [0, 1].")
+    return resolved
+
+
+def _assign_draft_token_budget_slo(
+    confidence_probs: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    capacities: torch.Tensor,
+    draft_budget: int,
+    num_steps: int,
+    slo_target_len: torch.Tensor,
+    total_len: torch.Tensor,
+    weights: torch.Tensor,
+) -> None:
+    """`_assign_draft_token_budget` with the ranking tilted by each request's
+    pace against its TPOT SLO; the budget itself is unchanged.
+
+    `slo_target_len` is the length a request must have reached when this step
+    ends to be on pace (NaN without an SLO), so `need` is the number of tokens
+    it has to commit in this step. `weights` holds the weight of a lagging
+    request (need > 1), the weight of one that is ahead, and the margin (need <
+    -margin). A weight scales every candidate of a request alike, so the
+    admitted candidates still form a prefix of each request's drafts.
+    """
+    survival = confidence_probs[idx_mapping].cumprod(dim=1)
+    steps = torch.arange(num_steps, device=survival.device)
+    out_of_range = steps[None, :] >= capacities[:, None]
+    need = slo_target_len[idx_mapping] - total_len[idx_mapping].to(
+        slo_target_len.dtype
+    )
+    one = torch.ones_like(need)
+    # NaN compares false both ways: requests without an SLO keep weight 1.
+    weight = torch.where(
+        need > 1.0,
+        weights[0] * one,
+        torch.where(need < -weights[2], weights[1] * one, one),
+    )
+    score = (survival * weight[:, None]).masked_fill(out_of_range, -float("inf"))
+    flat = score.flatten()
+    winners = flat.topk(draft_budget).indices
+    admitted = torch.zeros_like(flat, dtype=torch.bool).index_fill_(0, winners, True)
+    torch.sum(admitted.view_as(survival), dim=1, dtype=capacities.dtype, out=capacities)
+
+
+_assign_draft_token_budget_slo_compiled = torch.compile(
+    _assign_draft_token_budget_slo, dynamic=True
 )
 
 
@@ -297,6 +400,9 @@ class AdaptiveVerificationManager:
     _pad_lut: np.ndarray | None = None
     _rate_objective = False
     _log_interval = 0
+    # SLO-aware allocation is off until a request brings an SLO.
+    _slo_seen = False
+    _slo_active = False
 
     def __init__(
         self,
@@ -306,6 +412,7 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         cost_model: str = "profile",
         objective: str = "step",
+        slo_policy: dict[str, Any] | None = None,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -380,10 +487,145 @@ class AdaptiveVerificationManager:
         # more token costs.
         self._log_err = np.zeros(5, dtype=np.float64)
 
-    def add_request(self, req_idx: int) -> None:
+        # SLO-aware allocation. The policy starts from the speculative config
+        # and follows the JSON file VLLM_ADAPTIVE_VERIFICATION_SLO_FILE names,
+        # if any, whenever that file changes.
+        self._slo_policy = resolve_slo_policy(slo_policy)
+        self._slo_config_policy = dict(self._slo_policy)
+        self._slo_file = envs.VLLM_ADAPTIVE_VERIFICATION_SLO_FILE
+        self._slo_file_mtime = -1.0
+        self._slo_step = 0
+        # Any request with an SLO so far: until then nothing below runs.
+        self._slo_seen = False
+        # Per request slot: the SLO (0 = none), when its clock started (its
+        # first sampling step, NaN before), its length then, and the length
+        # that keeps it on pace when the step being prepared ends.
+        self._slo_tpot_ms = np.zeros(max_num_reqs, dtype=np.float64)
+        self._slo_start_ms = np.full(max_num_reqs, np.nan, dtype=np.float64)
+        self._slo_start_len = np.zeros(max_num_reqs, dtype=np.float64)
+        self._slo_target_len_np = np.full(max_num_reqs, np.nan, dtype=np.float32)
+        self._slo_target_len = torch.full(
+            (max_num_reqs,), float("nan"), dtype=torch.float32, device=device
+        )
+        self._slo_weights = torch.ones(3, dtype=torch.float32, device=device)
+        # The requests' lengths, copied to the CPU with the confidences and
+        # as stale as they are: the budget is sized on them.
+        self._slo_stale_len = [
+            CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=device)
+            for _ in range(2)
+        ]
+        # Period of a step, smoothed.
+        self._slo_step_ms = 10.0
+        self._slo_log = np.zeros(3, dtype=np.float64)
+        self._apply_slo_policy()
+
+    def _apply_slo_policy(self) -> None:
+        policy = self._slo_policy
+        async_tensor_h2d(
+            np.array([policy["wl"], policy["wd"], policy["margin"]], dtype=np.float32),
+            out=self._slo_weights,
+        )
+        self._slo_active = bool(policy["enabled"]) and self._slo_seen
+
+    def _reload_slo_policy(self) -> None:
+        """Follow the policy file. It is read on the engine's critical path:
+        keep it on a local disk."""
+        assert self._slo_file is not None
+        try:
+            mtime = os.stat(self._slo_file).st_mtime
+        except OSError:
+            return
+        if mtime == self._slo_file_mtime:
+            return
+        self._slo_file_mtime = mtime
+        try:
+            with open(self._slo_file) as f:
+                policy = json.load(f)
+            known = {k: v for k, v in policy.items() if k in SLO_POLICY_DEFAULTS}
+            self._slo_policy = resolve_slo_policy(known, self._slo_config_policy)
+        except (OSError, ValueError, AttributeError) as e:
+            logger.warning("Adaptive verification: SLO policy file ignored: %r", e)
+            return
+        ignored = sorted(set(policy) - set(known))
+        logger.info(
+            "Adaptive verification: SLO policy %s%s",
+            self._slo_policy,
+            f" (unknown keys ignored: {ignored})" if ignored else "",
+        )
+        self._apply_slo_policy()
+
+    def add_request(
+        self, req_idx: int, slo_tpot_ms: float | None = None, prefill_len: int = 0
+    ) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         self._pending_resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
+        has_slo = slo_tpot_ms is not None and slo_tpot_ms > 0.0
+        self._slo_tpot_ms[req_idx] = slo_tpot_ms if has_slo else 0.0
+        self._slo_start_ms[req_idx] = np.nan
+        self._slo_start_len[req_idx] = prefill_len
+        self._slo_target_len_np[req_idx] = np.nan
+        if has_slo and not self._slo_seen:
+            self._slo_seen = True
+            self._apply_slo_policy()
+
+    def _update_slo_targets(self, slots: np.ndarray, sampling: np.ndarray) -> None:
+        """Refresh the length each request of the step needs to be on pace.
+
+        A request's clock starts when its first sampling step is prepared, so
+        the pace is that of the tokens after the first one, as TPOT is."""
+        if self._slo_file is not None:
+            if self._slo_step % _SLO_RELOAD_STEPS == 0:
+                self._reload_slo_policy()
+            self._slo_step += 1
+        if not self._slo_active:
+            return
+        now = time.perf_counter() * 1e3
+        tpot = self._slo_tpot_ms[slots]
+        start = self._slo_start_ms[slots]
+        starting = sampling & (tpot > 0.0) & np.isnan(start)
+        if starting.any():
+            start[starting] = now
+            self._slo_start_ms[slots[starting]] = now
+        end = now + _SLO_LEAD_STEPS * self._slo_step_ms
+        with np.errstate(divide="ignore", invalid="ignore"):
+            target = (end - start) / tpot + self._slo_start_len[slots]
+        target[tpot <= 0.0] = np.nan
+        self._slo_target_len_np[slots] = target
+        async_tensor_h2d(self._slo_target_len_np, out=self._slo_target_len)
+
+    def _discounted_scores(
+        self,
+        slots: np.ndarray,
+        survival_probability: np.ndarray,
+        valid: np.ndarray,
+        max_draft_budget: int,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Scores the budget is sized on when requests ahead of their SLO are
+        discounted: (expected tokens, what they count for), both in the order
+        the candidates would be admitted. None while the discount is off."""
+        policy = self._slo_policy
+        # One step old, like the confidences: slightly more requests look
+        # lagging than are.
+        produced = self._slo_stale_len[self._stale_idx].np[slots]
+        need = self._slo_target_len_np[slots] - produced
+        has_slo = need == need
+        lagging = need > 1.0
+        ahead = need < -policy["margin"]
+        self._slo_log += (has_slo.sum(), lagging.sum(), ahead.sum())
+        if not policy["discount_budget"] or max_draft_budget == 0:
+            return None
+        # With nobody behind, a shorter step only slows down requests that are
+        # building a lead (and, under an arrival stream, fills the engine).
+        if lagging.sum() < policy["budget_gate"] * max(int(has_slo.sum()), 1):
+            return None
+        budget_wd = policy["budget_wd"]
+        weight = np.where(ahead, policy["wd"] if budget_wd is None else budget_wd, 1.0)
+        # Lagging requests count 1, not `wl`: their weight orders the
+        # candidates, but must not buy a longer step.
+        weighted = (survival_probability * weight[:, None])[valid]
+        order = np.argsort(-weighted)[:max_draft_budget]
+        return survival_probability[valid][order], weighted[order]
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
@@ -480,17 +722,22 @@ class AdaptiveVerificationManager:
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
+        len_slot = self._slo_stale_len[write_idx] if self._slo_seen else None
+        if len_slot is not None:
+            len_slot.gpu.copy_(self.req_states.total_len.gpu)
 
         current_stream = torch.cuda.current_stream(self.req_states.device)
         self._copy_stream.wait_stream(current_stream)
         with stream(self._copy_stream, current_stream):
             write_slot.copy_to_cpu()
+            if len_slot is not None:
+                len_slot.copy_to_cpu()
             self._copy_events[write_idx].record()
 
     def on_forward_start(self) -> None:
         """A step's forward pass is about to be queued: time the step that
         ends here, and hand the finished periods to the cost model."""
-        if self._cost_model is None:
+        if self._cost_model is None and not self._slo_seen:
             return
         event = torch.cuda.Event(enable_timing=True)
         event.record()
@@ -515,6 +762,10 @@ class AdaptiveVerificationManager:
                     table_slope,
                     model_slope,
                 )
+            if step_ms < 1e3:
+                self._slo_step_ms += 0.1 * (step_ms - self._slo_step_ms)
+            if self._cost_model is None:
+                continue
             self._rate_tokens = _RATE_DECAY * self._rate_tokens + expected
             self._rate_ms = _RATE_DECAY * self._rate_ms + step_ms
             self._cost_model.observe(
@@ -570,13 +821,33 @@ class AdaptiveVerificationManager:
         )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
-        num_sampling_requests = np.count_nonzero(
+        sampling = (
             self.req_states.num_computed_tokens_np[slots] + num_non_draft_tokens
             >= self.req_states.prefill_len.np[slots]
         )
+        num_sampling_requests = np.count_nonzero(sampling)
+        # What the budget is sized on: the expected tokens, unless requests
+        # ahead of their SLO are discounted.
+        counted_scores = scores
+        if self._slo_seen:
+            self._update_slo_targets(slots, sampling)
+            if self._slo_active:
+                discounted = self._discounted_scores(
+                    slots, survival_probability, valid, max_draft_budget
+                )
+                if discounted is not None:
+                    scores, counted_scores = discounted
         num_tokens_to_estimated_accepted_tokens = np.concatenate(
             ([num_sampling_requests], num_sampling_requests + np.cumsum(scores))
         )
+        objective_tokens = num_tokens_to_estimated_accepted_tokens
+        if counted_scores is not scores:
+            objective_tokens = np.concatenate(
+                (
+                    [num_sampling_requests],
+                    num_sampling_requests + np.cumsum(counted_scores),
+                )
+            )
         costs = (
             draft_cost_ms[len(req_ids)]
             + verify_cost_ms[
@@ -612,13 +883,12 @@ class AdaptiveVerificationManager:
             ):
                 costs = model.step_cost(num_reqs, num_tokens, context, prefill_tokens)
         if rate is None:
-            draft_budget = int(
-                np.argmax(num_tokens_to_estimated_accepted_tokens / costs)
-            )
+            draft_budget = int(np.argmax(objective_tokens / costs))
         else:
-            draft_budget = int(
-                np.argmax(num_tokens_to_estimated_accepted_tokens - rate * costs)
-            )
+            draft_budget = int(np.argmax(objective_tokens - rate * costs))
+        if model is None and self._slo_seen:
+            # Timed for the step period the SLO targets look ahead by.
+            self._step_meta = (num_reqs, 0, 0, 0, 0.0, None)
         if model is not None:
             said = None
             if self._log_interval and model.ready and prefill_tokens == 0:
@@ -664,7 +934,8 @@ class AdaptiveVerificationManager:
             "cost=%.2fms (no drafts: %.2fms) rate=%.3f tok/ms; cost model: "
             "samples=%d (%d with prefill) ready=%s rel_err=%.3f theta=%s; period "
             "error over %d decode steps: tables %.1f%% model %.1f%%; ms per "
-            "extra token: tables %.4f model %.4f",
+            "extra token: tables %.4f model %.4f; SLO requests per step %.1f, "
+            "lagging %.2f, ahead %.2f",
             int(acc[0]),
             acc[1] / acc[0],
             acc[2] / max(acc[1], 1.0),
@@ -679,9 +950,13 @@ class AdaptiveVerificationManager:
             None if model.theta is None else np.round(model.theta, 3).tolist(),
             int(self._log_err[0]),
             *(self._log_err[1:] / max(self._log_err[0], 1.0) * (100, 100, 1, 1)),
+            self._slo_log[0] / acc[0],
+            self._slo_log[1] / max(self._slo_log[0], 1.0),
+            self._slo_log[2] / max(self._slo_log[0], 1.0),
         )
         acc.fill(0.0)
         self._log_err.fill(0.0)
+        self._slo_log.fill(0.0)
 
     def compact_batch(
         self,
@@ -751,13 +1026,25 @@ class AdaptiveVerificationManager:
         else:
             async_tensor_h2d(scheduled_drafts, out=capacities)
             if draft_budget < int(scheduled_drafts.sum()):
-                _assign_draft_token_budget_compiled(
-                    self._confidence_probs,
-                    idx_mapping,
-                    capacities,
-                    draft_budget,
-                    self.num_speculative_steps,
-                )
+                if self._slo_active:
+                    _assign_draft_token_budget_slo_compiled(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        draft_budget,
+                        self.num_speculative_steps,
+                        self._slo_target_len,
+                        self.req_states.total_len.gpu,
+                        self._slo_weights,
+                    )
+                else:
+                    _assign_draft_token_budget_compiled(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        draft_budget,
+                        self.num_speculative_steps,
+                    )
 
         num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
         async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
@@ -794,6 +1081,7 @@ def maybe_create_adaptive_verification_manager(
     additional_attn_cg_support: tuple[AttentionCGSupport, str | None] | None = None,
     cost_model: str = "profile",
     objective: str = "step",
+    slo_policy: dict[str, Any] | None = None,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -844,4 +1132,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         cost_model=cost_model,
         objective=objective,
+        slo_policy=slo_policy,
     )

@@ -676,6 +676,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             objective=getattr(
                 self.speculative_config, "adaptive_verification_objective", "step"
             ),
+            slo_policy=getattr(
+                self.speculative_config, "adaptive_verification_slo", None
+            ),
         )
 
         self.block_tables = BlockTables(
@@ -1177,7 +1180,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
-                self.adaptive_verification.add_request(req_index)
+                extra_args = (sampling_params and sampling_params.extra_args) or {}
+                self.adaptive_verification.add_request(
+                    req_index,
+                    extra_args.get("slo_tpot_ms"),
+                    len(new_req_data.prefill_token_ids),
+                )
             if isinstance(self.speculator, RemoteSpeculator):
                 self.speculator.on_request_added(
                     req_index,

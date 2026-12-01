@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL: int = 0
+    VLLM_ADAPTIVE_VERIFICATION_SLO_FILE: str | None = None
     VLLM_USE_RAY_COMPILED_DAG_CHANNEL_TYPE: Literal["auto", "nccl", "shm"] = "auto"
     VLLM_USE_RAY_COMPILED_DAG_OVERLAP_COMM: bool = False
     VLLM_USE_RAY_WRAPPED_PP_COMM: bool = True
@@ -1111,6 +1112,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # many steps (0 = never).
     "VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_LOG_INTERVAL", "0")
+    ),
+    # JSON file with the SLO policy of adaptive verification (the keys of
+    # speculative_config.adaptive_verification_slo). The engine re-reads it
+    # when it changes, so a policy can be tuned without a restart. It is read
+    # on the engine's critical path: keep it on a local disk.
+    "VLLM_ADAPTIVE_VERIFICATION_SLO_FILE": lambda: os.getenv(
+        "VLLM_ADAPTIVE_VERIFICATION_SLO_FILE", None
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests

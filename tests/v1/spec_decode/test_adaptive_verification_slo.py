@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""SLO-aware allocation of adaptive verification."""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+    SLO_POLICY_DEFAULTS,
+    AdaptiveVerificationManager,
+    _assign_draft_token_budget,
+    _assign_draft_token_budget_slo,
+    resolve_slo_policy,
+)
+
+NAN = float("nan")
+
+
+def admitted(confidences, need, budget, weights=(2.0, 0.5, 10.0)):
+    """Drafts each request gets verified; `need` = tokens it must commit to be
+    on pace (NaN: no SLO)."""
+    num_reqs, num_steps = len(confidences), len(confidences[0])
+    capacities = torch.full((num_reqs,), num_steps, dtype=torch.int32)
+    _assign_draft_token_budget_slo(
+        torch.tensor(confidences, dtype=torch.float32),
+        torch.arange(num_reqs),
+        capacities,
+        budget,
+        num_steps,
+        torch.tensor(need, dtype=torch.float32),
+        torch.zeros(num_reqs, dtype=torch.int32),
+        torch.tensor(weights, dtype=torch.float32),
+    )
+    return capacities.tolist()
+
+
+def test_requests_without_slo_are_ranked_as_before():
+    rng = np.random.default_rng(0)
+    confidences = rng.uniform(0.3, 0.95, size=(6, 5)).tolist()
+    for budget in (4, 11, 23):
+        expected = torch.full((6,), 5, dtype=torch.int32)
+        _assign_draft_token_budget(
+            torch.tensor(confidences, dtype=torch.float32),
+            torch.arange(6),
+            expected,
+            budget,
+            5,
+        )
+        assert admitted(confidences, [NAN] * 6, budget) == expected.tolist()
+        # On pace is neither behind nor ahead.
+        assert admitted(confidences, [0.0] * 6, budget) == expected.tolist()
+
+
+def test_a_lagging_request_takes_slots_from_a_better_draft():
+    confidences = [[0.7] * 4, [0.6] * 4]
+    assert admitted(confidences, [NAN, NAN], 3) == [2, 1]
+    # The second request needs three tokens to be back on pace.
+    assert admitted(confidences, [0.0, 3.0], 3) == [1, 2]
+    # The token every step guarantees is enough: not lagging.
+    assert admitted(confidences, [0.0, 1.0], 3) == [2, 1]
+
+
+def test_a_request_ahead_of_its_slo_gives_slots_up():
+    confidences = [[0.7] * 4, [0.6] * 4]
+    assert admitted(confidences, [-20.0, 0.0], 3) == [1, 2]
+    # Ahead, but by less than the margin.
+    assert admitted(confidences, [-5.0, 0.0], 3) == [2, 1]
+
+
+def test_the_budget_is_spent_whoever_gets_it():
+    rng = np.random.default_rng(1)
+    confidences = rng.uniform(0.3, 0.95, size=(8, 7)).tolist()
+    need = [3.0, -30.0, 0.0, NAN, 5.0, -15.0, 1.5, NAN]
+    for budget in (1, 9, 30, 55):
+        assert sum(admitted(confidences, need, budget)) == budget
+
+
+def test_policy_defaults_overrides_and_checks():
+    assert resolve_slo_policy(None) == SLO_POLICY_DEFAULTS
+    policy = resolve_slo_policy({"wl": 4, "discount_budget": False})
+    assert policy["wl"] == 4.0 and not policy["discount_budget"]
+    assert policy["wd"] == SLO_POLICY_DEFAULTS["wd"]
+    # A later policy starts from the one it is given, not from the defaults.
+    assert resolve_slo_policy({"margin": 20}, policy)["wl"] == 4.0
+    with pytest.raises(ValueError, match="Unknown"):
+        resolve_slo_policy({"mode": "weight"})
+    with pytest.raises(ValueError, match="wd in"):
+        resolve_slo_policy({"wd": 2.0})
+    with pytest.raises(ValueError, match="true or false"):
+        resolve_slo_policy({"enabled": 1})
+
+
+def make_manager(need: np.ndarray, policy: dict) -> AdaptiveVerificationManager:
+    """Eight requests with four drafts of confidence 0.8 each; a step costs
+    2 ms and 0.1 ms per token."""
+    num_reqs, num_steps = len(need), 4
+    manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
+    manager.num_speculative_steps = num_steps
+    manager._stale_confidences = [SimpleNamespace(np=np.full((num_reqs, num_steps), 0.8))]
+    manager._stale_idx = 0
+    manager.req_states = SimpleNamespace(
+        req_id_to_index={f"r{i}": i for i in range(num_reqs)},
+        num_computed_tokens_np=np.ones(num_reqs, dtype=np.int32),
+        prefill_len=SimpleNamespace(np=np.ones(num_reqs, dtype=np.int32)),
+    )
+    manager.cost_tables = (np.zeros(num_reqs + 1), 2.0 + 0.1 * np.arange(64))
+    manager._max_total_logits = 1 << 30
+    manager.num_bonus_tokens = 1
+    manager._slo_seen = True
+    manager._slo_policy = resolve_slo_policy(policy)
+    manager._slo_active = manager._slo_policy["enabled"]
+    manager._slo_file = None
+    manager._slo_target_len_np = need.astype(np.float32)
+    manager._slo_stale_len = [SimpleNamespace(np=np.zeros(num_reqs, dtype=np.int32))]
+    manager._slo_log = np.zeros(3)
+    manager._update_slo_targets = lambda slots, sampling: None
+    return manager
+
+
+def budget(manager: AdaptiveVerificationManager) -> int:
+    req_ids = list(manager.req_states.req_id_to_index)
+    k = manager.num_speculative_steps
+    num_tokens = manager.get_num_tokens(
+        dict.fromkeys(req_ids, 1 + k), dict.fromkeys(req_ids, [0] * k)
+    )
+    return num_tokens - len(req_ids)
+
+
+def test_budget_shrinks_when_requests_ahead_are_discounted():
+    # Four requests behind their SLO, four well ahead of it.
+    need = np.array([3.0] * 4 + [-20.0] * 4)
+    plain = budget(make_manager(need, {"discount_budget": False}))
+    # Every draft token is worth verifying on its own merits up to the third.
+    assert plain == 24
+    # Discounted, the requests ahead keep one draft each.
+    assert budget(make_manager(need, {})) == 20
+    assert budget(make_manager(need, {"budget_wd": 0.25})) == 16
+    # The discount waits until enough requests are behind.
+    assert budget(make_manager(need, {"budget_gate": 0.6})) == plain
+    # No request ahead: nothing to discount.
+    assert budget(make_manager(np.array([3.0] * 8), {})) == plain
+    # Policy off, or requests without an SLO: sized as before.
+    assert budget(make_manager(need, {"enabled": False})) == plain
+    assert budget(make_manager(np.full(8, np.nan), {})) == plain

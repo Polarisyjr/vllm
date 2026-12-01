@@ -564,6 +564,17 @@ class SpeculativeConfig:
     """What the budget maximizes: "step", the expected tokens of the step over
     its cost, or "rate", the expected tokens minus the cost priced at the
     throughput of the recent steps (with the online cost model only)."""
+    adaptive_verification_slo: dict[str, Any] | None = None
+    """How adaptive verification serves requests that carry a TPOT SLO
+    (`SamplingParams.extra_args["slo_tpot_ms"]`); keys left out keep their
+    defaults. "enabled" (true); ranking: "wl" (2.0) and "wd" (0.5), the
+    weights of the draft tokens of requests behind and ahead of their SLO, and
+    "margin" (10), the tokens a request must be ahead by; budget:
+    "discount_budget" (true), "budget_wd" (default: "wd") and "budget_gate"
+    (0.1): tokens of requests ahead count less when the budget is sized, while
+    at least that share of the requests is behind. The JSON file named by
+    VLLM_ADAPTIVE_VERIFICATION_SLO_FILE, if set, overrides these while the
+    engine runs."""
 
     drafter_endpoint: str | list[str] | None = None
     """"host:port" of a drafter engine (`python -m vllm.v1.drafter.serve`) that
