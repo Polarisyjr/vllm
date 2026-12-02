@@ -89,7 +89,10 @@ SLO_POLICY_DEFAULTS: dict[str, Any] = {
     # Off: requests are ranked and the budget is sized as without SLOs.
     "enabled": True,
     # Ranking: a candidate competes with its survival probability times the
-    # weight of its request, `wl` if lagging and `wd` if ahead.
+    # weight of its request, `wl` if lagging and `wd` if ahead. A request
+    # ahead gives way only in a step where a lagging request has a draft to
+    # take the slot with: among requests that are all on pace, the ranking
+    # is the plain one.
     "wl": 2.0,
     "wd": 0.5,
     "margin": 10.0,
@@ -109,11 +112,20 @@ SLO_POLICY_DEFAULTS: dict[str, Any] = {
     # or requests behind by more than max_need tokens (0 = off).
     "min_s": 0.0,
     "max_need": 0.0,
-    # Inner PI loop: cap per-step expected-token loss at max_loss (0 = off).
+    # Loss controller: keeps the tokens per ms a step is expected to yield
+    # within max_loss of the step the plain rule would run (0 = off), by
+    # scaling `wl` and `wd` toward 1. The scale grows by up to adapt_lr a
+    # step while the loss is below max_loss, and shrinks in proportion to
+    # the excess, by half at most, when it is above.
     "max_loss": 0.0,
     "adapt_lr": 0.2,
-    # Outer queue_guard: linearly back off strength to 0 as the EMA of
-    # batch-cap saturation moves from sat_lo to sat_hi (0 = off).
+    # Guard: the strength falls linearly to 0 as the load moves from sat_lo to
+    # sat_hi (both 0 = off). The load is the pace the SLOs ask of a step over
+    # the pace the step delivers: tokens a request must commit in one step
+    # period (period / TPOT SLO, averaged over the requests) over the tokens a
+    # request is expected to commit, smoothed over about 100 steps. Well below
+    # 1 the engine has pace to spare and moving slots helps those behind; near
+    # 1 it has none to move. It needs no limit on the number of requests.
     "sat_lo": 0.0,
     "sat_hi": 0.0,
 }
@@ -157,8 +169,10 @@ def resolve_slo_policy(
         raise ValueError("SLO policy: donor_s_min and min_s must be in [0, 1].")
     if resolved["max_need"] < 0.0 or resolved["max_loss"] < 0.0 or resolved["adapt_lr"] <= 0.0:
         raise ValueError("SLO policy: max_need, max_loss must be >= 0 and adapt_lr > 0.")
-    if not (0.0 <= resolved["sat_lo"] <= resolved["sat_hi"] <= 1.0):
-        raise ValueError("SLO policy: must satisfy 0 <= sat_lo <= sat_hi <= 1.")
+    if resolved["sat_lo"] < 0.0 or resolved["sat_hi"] < resolved["sat_lo"] or (
+        resolved["sat_hi"] > 0.0 and resolved["sat_hi"] == resolved["sat_lo"]
+    ):
+        raise ValueError("SLO policy: must satisfy 0 <= sat_lo < sat_hi, or both 0.")
     return resolved
 
 
@@ -191,10 +205,12 @@ def _assign_draft_token_budget_slo(
     if weights.shape[0] == 3:
         one = torch.ones_like(need)
         # NaN compares false both ways: requests without an SLO keep weight 1.
+        lagging = need > 1.0
+        any_lag = (lagging[:, None] & ~out_of_range).any()
         weight = torch.where(
-            need > 1.0,
+            lagging,
             weights[0] * one,
-            torch.where(need < -weights[2], weights[1] * one, one),
+            torch.where((need < -weights[2]) & any_lag, weights[1] * one, one),
         )
         score = (survival * weight[:, None]).masked_fill(out_of_range, -float("inf"))
     else:
@@ -212,7 +228,9 @@ def _assign_draft_token_budget_slo(
             torch.ones_like(survival, dtype=torch.bool),
         )
         lag_pos = is_lag[:, None] & pos_need & (survival >= min_s)
-        ahead_pos = is_ahead[:, None] & (survival <= donor_s_min)
+        # Nobody to give way to: no request ahead is held back.
+        any_lag = (lag_pos & ~out_of_range).any()
+        ahead_pos = is_ahead[:, None] & (survival <= donor_s_min) & any_lag
         score = torch.where(
             lag_pos,
             survival * wl,
@@ -564,6 +582,8 @@ class AdaptiveVerificationManager:
         self._slo_start_ms = np.full(max_num_reqs, np.nan, dtype=np.float64)
         self._slo_start_len = np.zeros(max_num_reqs, dtype=np.float64)
         self._slo_target_len_np = np.full(max_num_reqs, np.nan, dtype=np.float32)
+        # The targets of the step before: what the stale lengths are held to.
+        self._slo_prev_target_np = np.full(max_num_reqs, np.nan, dtype=np.float32)
         self._slo_target_len = torch.full(
             (max_num_reqs,), float("nan"), dtype=torch.float32, device=device
         )
@@ -604,7 +624,6 @@ class AdaptiveVerificationManager:
     def _apply_slo_policy(self) -> None:
         policy = self._slo_policy
         self._slo_ctrl_scale = 1.0
-        self._slo_sat_ema = 0.0
         self._slo_last_scale = -1.0
         self._slo_eval_step = 0
         self._slo_active = bool(policy["enabled"]) and self._slo_seen
@@ -672,6 +691,7 @@ class AdaptiveVerificationManager:
         self._slo_start_ms[req_idx] = np.nan
         self._slo_start_len[req_idx] = prefill_len
         self._slo_target_len_np[req_idx] = np.nan
+        self._slo_prev_target_np[req_idx] = np.nan
         if has_slo and not self._slo_seen:
             self._slo_seen = True
             self._apply_slo_policy()
@@ -699,6 +719,7 @@ class AdaptiveVerificationManager:
         with np.errstate(divide="ignore", invalid="ignore"):
             target = (end - start) / tpot + self._slo_start_len[slots]
         target[tpot <= 0.0] = np.nan
+        self._slo_prev_target_np[slots] = self._slo_target_len_np[slots]
         self._slo_target_len_np[slots] = target
         async_tensor_h2d(self._slo_target_len_np, out=self._slo_target_len)
 
@@ -709,14 +730,19 @@ class AdaptiveVerificationManager:
         valid: np.ndarray,
         max_draft_budget: int,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        """Scores the budget is sized on when requests ahead of their SLO are
-        discounted: (expected tokens, what they count for), both in the order
-        the candidates would be admitted. None while the discount is off."""
+        """Scores the budget is sized on while the SLO kernel ranks the
+        candidates: (expected tokens, what they count for), both in the order
+        that kernel admits them. They count for less than they are expected
+        to yield only while requests ahead are discounted. None when the
+        plain kernel ranks."""
         policy = self._slo_policy
-        # One step old, like the confidences: slightly more requests look
-        # lagging than are.
+        # The lengths are one step old, like the confidences, so they are held
+        # to the targets of that step: a request counts as lagging here if the
+        # kernel saw it lagging a step ago. (Against this step's targets, the
+        # tokens of the last step would all count as still missing.) A request
+        # in its first decode step has no such target yet and is left out.
         produced = self._slo_stale_len[self._stale_idx].np[slots]
-        need = self._slo_target_len_np[slots] - produced
+        need = self._slo_prev_target_np[slots] - produced
         has_slo = need == need
         n_slo = int(has_slo.sum())
         lagging = has_slo & (need > 1.0)
@@ -726,10 +752,8 @@ class AdaptiveVerificationManager:
         n_lag, n_resc, n_ahead = int(lagging.sum()), int(rescuable.sum()), int(ahead.sum())
         self._slo_log += (n_slo, n_lag, n_ahead)
 
-        # Outer queue_guard: smooth backoff when pinned at max_num_seqs.
-        max_reqs = int(getattr(self.req_states, "max_num_reqs", len(self._slo_target_len_np)))
-        is_pinned = 1.0 if len(slots) >= max(max_reqs - 1, 1) else 0.0
-        self._slo_sat_ema = 0.99 * getattr(self, "_slo_sat_ema", 0.0) + 0.01 * is_pinned
+        # Guard: back off as the SLOs come to ask for all the pace there is
+        # (the load is measured where the budget is chosen).
         sat_lo, sat_hi = policy["sat_lo"], policy["sat_hi"]
         sat_cap = (
             float(np.clip((sat_hi - self._slo_sat_ema) / (sat_hi - sat_lo), 0.0, 1.0))
@@ -762,7 +786,10 @@ class AdaptiveVerificationManager:
         need_loss = (policy["max_loss"] > 0.0 and eval_step % 4 == 0) or (
             getattr(self, "_slo_stats_acc", None) is not None and eval_step % 16 == 0
         )
-        if not do_discount and not need_loss:
+        # The order matters whenever the SLO kernel ranks: a budget sized in
+        # the plain order would count on candidates that kernel passes over.
+        kernel_order = self._slo_use_slo_kernel
+        if not kernel_order and not need_loss:
             self._slo_last_eval = (n_slo, n_lag, n_ahead, scale, None, n_resc > 0)
             return None
 
@@ -777,6 +804,8 @@ class AdaptiveVerificationManager:
         lag_pos = rescuable[:, None] & pos_need & pos_s
         donor_s_min = policy["donor_s_min"]
         ahead_pos = ahead[:, None] & (survival_probability <= donor_s_min) if donor_s_min < 1.0 else ahead[:, None]
+        # As in the kernel: nobody to give way to, no request ahead held back.
+        ahead_pos = ahead_pos & bool(np.any(lag_pos & valid))
 
         # Order candidates as the GPU ranking kernel does, while lagging
         # requests still count 1 toward the budget.
@@ -788,8 +817,10 @@ class AdaptiveVerificationManager:
         order = np.argsort(-rank_score)[:max_draft_budget]
         slo_expected = survival_probability[valid][order]
         self._slo_last_eval = (n_slo, n_lag, n_ahead, scale, slo_expected, n_resc > 0)
-        if not do_discount:
+        if not kernel_order:
             return None
+        if not do_discount:
+            return slo_expected, slo_expected
         bwd = policy["wd"] if policy["budget_wd"] is None else policy["budget_wd"]
         eff_bwd = 1.0 - scale * (1.0 - bwd)
         weighted = np.where(ahead_pos, survival_probability * eff_bwd, survival_probability)[valid]
@@ -1081,6 +1112,21 @@ class AdaptiveVerificationManager:
             draft_budget = int(np.argmax(objective_tokens / costs))
         else:
             draft_budget = int(np.argmax(objective_tokens - rate * costs))
+        if self._slo_active:
+            # The guard's load: the pace the SLOs ask of this step over the
+            # pace it is expected to deliver.
+            tpot = self._slo_tpot_ms[slots]
+            paced = sampling & (tpot > 0.0)
+            if paced.any():
+                asked = float((self._slo_step_ms / tpot[paced]).mean())
+                given = float(
+                    num_tokens_to_estimated_accepted_tokens[draft_budget]
+                ) / max(num_sampling_requests, 1)
+                load = asked / max(given, 1e-6)
+                if self._slo_sat_ema == 0.0:
+                    self._slo_sat_ema = load
+                else:
+                    self._slo_sat_ema += 0.01 * (load - self._slo_sat_ema)
         last_eval = getattr(self, "_slo_last_eval", None)
         if self._slo_active and last_eval is not None:
             n_slo, n_lag, n_ahead, scale, slo_expected, has_resc = last_eval
@@ -1088,16 +1134,35 @@ class AdaptiveVerificationManager:
             step_loss, loss_sample = 0.0, 0.0
             if slo_expected is not None:
                 loss_sample = 1.0
-                g_plain = float(num_sampling_requests + plain_scores[:draft_budget].sum())
-                g_slo = float(num_sampling_requests + slo_expected[:draft_budget].sum())
-                step_loss = max(0.0, (g_plain - g_slo) / max(g_plain, 1.0))
+                # Against the step the plain rule would run: its own budget,
+                # its own order. So a budget the discount shortened counts too.
+                plain_tokens = np.concatenate(
+                    (
+                        [num_sampling_requests],
+                        num_sampling_requests + np.cumsum(plain_scores),
+                    )
+                )
+                if rate is None:
+                    plain_budget = int(np.argmax(plain_tokens / costs))
+                else:
+                    plain_budget = int(np.argmax(plain_tokens - rate * costs))
+                plain_rate = plain_tokens[plain_budget] / costs[plain_budget]
+                slo_rate = (
+                    num_tokens_to_estimated_accepted_tokens[draft_budget]
+                    / costs[draft_budget]
+                )
+                step_loss = max(0.0, 1.0 - float(slo_rate / plain_rate))
                 p = self._slo_policy
-                if p["max_loss"] > 0.0:
+                max_loss = p["max_loss"]
+                if max_loss > 0.0:
                     ctrl = float(getattr(self, "_slo_ctrl_scale", 1.0))
-                    err = (p["max_loss"] - step_loss) / max(p["max_loss"], 1e-4)
-                    if err > 0.0 and (not has_resc or scale < ctrl - 1e-3):
-                        err = 0.0
-                    self._slo_ctrl_scale = float(np.clip(ctrl + p["adapt_lr"] * err, 0.0, 1.0))
+                    if step_loss > max_loss:
+                        # Where a loss in proportion to the scale would meet
+                        # the cap; one bad step does not switch the rule off.
+                        ctrl *= max(0.5, max_loss / step_loss)
+                    elif has_resc and scale >= ctrl - 1e-3:
+                        ctrl += p["adapt_lr"] * (1.0 - step_loss / max_loss)
+                    self._slo_ctrl_scale = float(np.clip(ctrl, 0.0, 1.0))
             acc = getattr(self, "_slo_stats_acc", None)
             if acc is not None:
                 acc += (1.0, n_slo, n_lag, n_ahead, draft_budget, step_loss, scale, loss_sample)

@@ -63,11 +63,29 @@ def test_a_lagging_request_takes_slots_from_a_better_draft():
     assert admitted(confidences, [0.0, 1.0], 3) == [2, 1]
 
 
-def test_a_request_ahead_of_its_slo_gives_slots_up():
-    confidences = [[0.7] * 4, [0.6] * 4]
-    assert admitted(confidences, [-20.0, 0.0], 3) == [1, 2]
+def test_a_request_ahead_of_its_slo_gives_slots_up_while_another_lags():
+    confidences = [[0.7] * 4, [0.6] * 4, [0.2] * 4]
+    # On pace, on pace, lagging.
+    assert admitted(confidences, [0.0, 0.0, 3.0], 4) == [2, 1, 1]
+    # The first is ahead: it gives a slot up, to whoever ranks next.
+    assert admitted(confidences, [-20.0, 0.0, 3.0], 4) == [1, 2, 1]
     # Ahead, but by less than the margin.
-    assert admitted(confidences, [-5.0, 0.0], 3) == [2, 1]
+    assert admitted(confidences, [-5.0, 0.0, 3.0], 4) == [2, 1, 1]
+    # Nobody lags: nobody is held back.
+    assert admitted(confidences, [-20.0, 0.0, 0.0], 4) == [2, 2, 0]
+    # Nor when the lagging request has no draft to take a slot with.
+    capacities = torch.tensor([4, 4, 0], dtype=torch.int32)
+    _assign_draft_token_budget_slo(
+        torch.tensor(confidences, dtype=torch.float32),
+        torch.arange(3),
+        capacities,
+        4,
+        4,
+        torch.tensor([-20.0, 0.0, 3.0]),
+        torch.zeros(3, dtype=torch.int32),
+        torch.tensor((2.0, 0.5, 10.0)),
+    )
+    assert capacities.tolist() == [2, 2, 0]
 
 
 def test_the_budget_is_spent_whoever_gets_it():
@@ -114,8 +132,14 @@ def make_manager(need: np.ndarray, policy: dict) -> AdaptiveVerificationManager:
     manager._slo_active = manager._slo_policy["enabled"]
     manager._slo_file = None
     manager._slo_target_len_np = need.astype(np.float32)
+    # The budget holds the stale lengths (zeros here) to the last step's targets.
+    manager._slo_prev_target_np = manager._slo_target_len_np
     manager._slo_stale_len = [SimpleNamespace(np=np.zeros(num_reqs, dtype=np.int32))]
     manager._slo_log = np.zeros(3)
+    # An SLO of 8 ms a token and steps of 10 ms: 1.25 tokens a step.
+    manager._slo_tpot_ms = np.where(np.isnan(need), 0.0, 8.0)
+    manager._slo_step_ms = 10.0
+    manager._slo_sat_ema = 0.0
     manager._update_slo_targets = lambda slots, sampling: None
     return manager
 
@@ -132,16 +156,23 @@ def budget(manager: AdaptiveVerificationManager) -> int:
 def test_budget_shrinks_when_requests_ahead_are_discounted():
     # Four requests behind their SLO, four well ahead of it.
     need = np.array([3.0] * 4 + [-20.0] * 4)
-    plain = budget(make_manager(need, {"discount_budget": False}))
+    plain = budget(make_manager(need, {"enabled": False}))
     # Every draft token is worth verifying on its own merits up to the third.
     assert plain == 24
+    # Ranked by their SLOs, the lagging requests' four drafts all come before
+    # the first of a request ahead, and the budget is sized in that order:
+    # the step that pays best then reaches the third draft of those ahead.
+    ranked = budget(make_manager(need, {"discount_budget": False}))
+    assert ranked == 28
     # Discounted, the requests ahead keep one draft each.
     assert budget(make_manager(need, {})) == 20
     assert budget(make_manager(need, {"budget_wd": 0.25})) == 16
     # The discount waits until enough requests are behind.
-    assert budget(make_manager(need, {"budget_gate": 0.6})) == plain
+    assert budget(make_manager(need, {"budget_gate": 0.6})) == ranked
     # No request ahead: nothing to discount.
     assert budget(make_manager(np.array([3.0] * 8), {})) == plain
+    # No request behind: those ahead are neither held back nor discounted.
+    assert budget(make_manager(np.array([0.0] * 4 + [-20.0] * 4), {})) == plain
     # Policy off, or requests without an SLO: sized as before.
     assert budget(make_manager(need, {"enabled": False})) == plain
     assert budget(make_manager(np.full(8, np.nan), {})) == plain
@@ -203,14 +234,16 @@ def test_prefix_only_limits_boost_to_deficit_prefix():
 
 def test_donor_s_min_protects_high_probability_ahead_tokens():
     # Req 0 is ahead with high survival [0.9, 0.81, 0.729, 0.6561];
-    # Req 1 is on pace with survival [0.6, 0.36, 0.216, 0.1296].
-    confidences = [[0.9] * 4, [0.6] * 4]
+    # Req 1 is on pace with survival [0.6, 0.36, 0.216, 0.1296];
+    # Req 2 lags (so that req 0 gives way at all) with drafts too poor to win.
+    confidences = [[0.9] * 4, [0.6] * 4, [0.1] * 4]
+    need = [-20.0, 0.0, 3.0]
     # Without donor_s_min (1.0): all of req 0 discounted by 0.5 -> req 1 steals slot 0.
     w_all = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 1.0)
-    assert admitted(confidences, [-20.0, 0.0], 3, weights=w_all) == [2, 1]
+    assert admitted(confidences, need, 3, weights=w_all) == [2, 1, 0]
     # With donor_s_min=0.65: all 4 of req 0 have survival > 0.65 -> fully protected!
     w_prot = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 0.65)
-    assert admitted(confidences, [-20.0, 0.0], 3, weights=w_prot) == [3, 0]
+    assert admitted(confidences, need, 3, weights=w_prot) == [3, 0, 0]
 
 
 def test_min_s_and_max_need_guardrails():
@@ -223,24 +256,61 @@ def test_min_s_and_max_need_guardrails():
     assert admitted(confidences_low, [0.0, 5.0], 2, weights=w_guard) == [2, 0]
 
 
-def test_loss_pi_scales_down_when_expected_loss_exceeds_max_loss():
-    # Two lagging requests with weak drafts (0.35), six ahead requests with strong drafts (0.9).
+def test_loss_controller_scales_the_rule_down_without_switching_it_off():
+    # Two lagging requests with weak drafts, six ahead with strong ones: at
+    # full strength the rule gives up far more than max_loss. With drafts this
+    # uniform the loss is all or nothing in the scale, so no scale sits at the
+    # cap: the controller has to move around the strength where the loss sets in.
     need = np.array([4.0, 4.0] + [-20.0] * 6)
     mgr = make_manager(need, {"wl": 3.0, "wd": 0.4, "max_loss": 0.005, "adapt_lr": 0.2})
     mgr._stale_confidences = [
         SimpleNamespace(np=np.array([[0.35] * 4] * 2 + [[0.9] * 4] * 6, dtype=np.float32))
     ]
     mgr._slo_ctrl_scale = 1.0
-    for _ in range(12):
+    scales = []
+    for _ in range(40):
         budget(mgr)
-    assert mgr._slo_ctrl_scale < 0.9
+        scales.append(mgr._slo_ctrl_scale)
+    # One step over the cap halves the scale at most ...
+    assert scales[0] == 0.5
+    # ... and it settles in a band: not back at full strength, never off.
+    assert 0.1 < min(scales[8:]) and max(scales[8:]) < 0.6
+    assert mgr._slo_use_slo_kernel
 
 
-def test_queue_guard_backs_off_under_sustained_saturation():
+def test_stale_lengths_are_held_to_the_targets_of_their_step():
+    # This step's targets ask four requests for three tokens. The lengths the
+    # budget sees are a step old, and a step ago those requests were on pace:
+    # they do not count as lagging, and nothing is discounted.
     need = np.array([3.0] * 4 + [-20.0] * 4)
-    mgr = make_manager(need, {"sat_lo": 0.55, "sat_hi": 0.75})
-    mgr.req_states.max_num_reqs = 8  # all 8 slots pinned every step
-    mgr._slo_sat_ema = 0.80
+    plain = budget(make_manager(need, {"enabled": False}))
+    manager = make_manager(need, {})
+    manager._slo_prev_target_np = np.array([0.0] * 4 + [-20.0] * 4, dtype=np.float32)
+    assert budget(manager) == plain
+    assert manager._slo_log.tolist() == [8, 0, 4]
+    # A request in its first decode step had no target a step ago: not judged.
+    manager = make_manager(need, {})
+    manager._slo_prev_target_np = np.full(8, np.nan, dtype=np.float32)
+    assert budget(manager) == plain
+    assert manager._slo_log.tolist() == [0, 0, 0]
+
+
+def test_guard_backs_off_as_the_slos_ask_for_all_the_pace_there_is():
+    need = np.array([3.0] * 4 + [-20.0] * 4)
+    mgr = make_manager(need, {"sat_lo": 0.9, "sat_hi": 1.1})
+    # The SLOs ask for 1.25 tokens a step and the step yields about 2.6 a
+    # request: half the pace is spare, and the rule runs at full strength.
     budget(mgr)
-    # At sat_ema > sat_hi (0.75), effective scale drops to 0 and kernel is bypassed.
-    assert not mgr._slo_use_slo_kernel
+    assert 0.4 < mgr._slo_sat_ema < 0.6 and mgr._slo_use_slo_kernel
+    # Steps three times as long: more is asked than a step yields. Once that
+    # has lasted, the rule is off, however many requests the engine may hold.
+    mgr._slo_step_ms = 30.0
+    for _ in range(400):
+        budget(mgr)
+    assert mgr._slo_sat_ema > 1.1 and not mgr._slo_use_slo_kernel
+    # The load is the engine's: a policy reload does not forget it.
+    mgr._slo_weights = None
+    mgr._apply_slo_policy()
+    assert mgr._slo_sat_ema > 1.1
+    with pytest.raises(ValueError, match="sat_lo < sat_hi"):
+        resolve_slo_policy({"sat_lo": 0.9, "sat_hi": 0.9})
