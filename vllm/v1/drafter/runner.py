@@ -210,6 +210,12 @@ class DraftRunner:
             cg_support = self._init_kv_cache(stub)
             cudagraph_mode = self._capture_graphs(cg_support)
             self._init_state()
+        # Sessions of the largest round the graphs hold: the widest pass has
+        # up to k + 1 tokens per session. None without graphs.
+        self._graph_sessions: int | None = None
+        capture_size = self.vllm_config.compilation_config.max_cudagraph_capture_size
+        if cudagraph_mode != CUDAGraphMode.NONE and capture_size:
+            self._graph_sessions = capture_size // (self.k + 1)
         logger.info(
             "Drafter ready: %s %s, k=%d, %d sessions per round, %d KV blocks x %d, "
             "cudagraph mode %s",
@@ -483,6 +489,17 @@ class DraftRunner:
         ib = self.input_buffers
         cpu = self._merge(steps, max_draft_tokens)
         b, n = cpu.num_sessions, cpu.num_tokens
+        if self._graph_sessions is not None and b > self._graph_sessions:
+            logger.warning(
+                "A round of %d sessions is more than the CUDA graphs hold (%d "
+                "sessions of %d drafts): passes of such rounds run without a "
+                "graph, far slower. Raise --max-cudagraph-capture-size. Not "
+                "said again.",
+                b,
+                self._graph_sessions,
+                self.k,
+            )
+            self._graph_sessions = None
         self.block_tables.apply_staged_writes()
         idx_mapping = async_tensor_h2d(cpu.rows, device=self.device, dtype=torch.int32)
 

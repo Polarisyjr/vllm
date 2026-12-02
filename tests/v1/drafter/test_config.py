@@ -61,3 +61,19 @@ def test_engine_methods():
             config(head)
     with pytest.raises(ValueError, match="must be one of"):
         config("ngram")
+
+
+def test_engine_graphs_cover_a_full_round_by_default():
+    def config(**kwargs):
+        return DrafterConfig(
+            method="dspark",
+            model="m",
+            target_model="t",
+            num_speculative_tokens=7,
+            **kwargs,
+        )
+
+    # 256 sessions of 7 drafts and the token they follow.
+    assert config().max_cudagraph_capture_size == 2048
+    assert config(max_num_batched_tokens=1024).max_cudagraph_capture_size == 1024
+    assert config(max_cudagraph_capture_size=512).max_cudagraph_capture_size == 512

@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from vllm.v1.drafter.protocol import METHODS
 
 POLICIES = ("fcfs", "priority")
+# vLLM's own default is 512 tokens on most GPUs: 64 sessions of 7 drafts.
+DEFAULT_CUDAGRAPH_CAPTURE_SIZE = 2048
 
 
 @dataclass
@@ -28,6 +30,9 @@ class DrafterConfig:
     scorer: str | None = None
     dtype: str = "auto"
     attention_backend: str | None = None
+    # Tokens of the largest pass a CUDA graph is captured for; a round with
+    # more runs without one. Default: 2048 (256 sessions of 7 drafts), or
+    # max_num_batched_tokens if that is less.
     max_cudagraph_capture_size: int | None = None
     # The GPU the engine runs on: "cuda:<index>" among the devices the
     # process sees.
@@ -81,3 +86,7 @@ class DrafterConfig:
             raise ValueError(f"scheduling policy must be one of {POLICIES}")
         if self.max_live_sessions is None:
             self.max_live_sessions = max(4 * self.max_sessions, 1024)
+        if self.max_cudagraph_capture_size is None:
+            self.max_cudagraph_capture_size = min(
+                DEFAULT_CUDAGRAPH_CAPTURE_SIZE, self.max_num_batched_tokens
+            )
