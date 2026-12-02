@@ -585,7 +585,8 @@ class SpeculativeConfig:
     weaken them as the pace the SLOs ask for approaches the pace the engine
     delivers, from full strength at a ratio of sat_lo to none at sat_hi. The
     JSON file named by VLLM_ADAPTIVE_VERIFICATION_SLO_FILE, if set, overrides
-    these while the engine runs."""
+    these while the engine runs; a file with a key that is none of these or
+    with a value that is no finite number is ignored as a whole."""
 
     drafter_endpoint: str | list[str] | None = None
     """"host:port" of a drafter engine (`python -m vllm.v1.drafter.serve`) that

@@ -101,7 +101,8 @@ SLO_POLICY_DEFAULTS: dict[str, Any] = {
     "lead_steps": 1.0,
     # Budget: candidates of requests ahead count `budget_wd` (default: `wd`)
     # of their expected token when the budget is sized, so the step gets
-    # shorter; only while at least `budget_gate` of the SLO requests lag.
+    # shorter; only while at least `budget_gate` of the SLO requests lag (and
+    # are not given up, see `max_need`).
     "discount_budget": True,
     "budget_wd": None,
     "budget_gate": 0.1,
@@ -136,6 +137,34 @@ SLO_POLICY_DEFAULTS: dict[str, Any] = {
 _SLO_RELOAD_STEPS = 32
 
 
+def _policy_number(key: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"SLO policy: {key} must be a finite number.")
+    if not math.isfinite(value):
+        raise ValueError(f"SLO policy: {key} must be a finite number.")
+    return float(value)
+
+
+def _request_slo_tpot_ms(value: Any) -> float:
+    """The TPOT SLO of a request in ms, 0 for none. `value` is what the client
+    sent: anything that is no finite number counts as none."""
+    if value is None:
+        return 0.0
+    tpot = math.nan
+    if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+        try:
+            tpot = float(value)
+        except ValueError:
+            pass
+    if math.isfinite(tpot):
+        return max(tpot, 0.0)
+    logger.warning_once(
+        "Adaptive verification: a request's slo_tpot_ms is not a finite "
+        "number; such requests are served without an SLO."
+    )
+    return 0.0
+
+
 def resolve_slo_policy(
     policy: dict[str, Any] | None, base: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -156,9 +185,9 @@ def resolve_slo_policy(
         "wl", "wd", "margin", "lead_steps", "budget_gate", "donor_s_min",
         "min_s", "max_need", "max_loss", "adapt_lr", "sat_lo", "sat_hi",
     ):
-        resolved[key] = float(resolved[key])
+        resolved[key] = _policy_number(key, resolved[key])
     if resolved["budget_wd"] is not None:
-        resolved["budget_wd"] = float(resolved["budget_wd"])
+        resolved["budget_wd"] = _policy_number("budget_wd", resolved["budget_wd"])
     if resolved["wl"] < 1.0 or not 0.0 < resolved["wd"] <= 1.0:
         raise ValueError("SLO policy: wl must be >= 1 and wd in (0, 1].")
     if resolved["budget_wd"] is not None and not 0.0 < resolved["budget_wd"] <= 1.0:
@@ -605,6 +634,9 @@ class AdaptiveVerificationManager:
         # Period of a step, smoothed.
         self._slo_step_ms = 10.0
         self._slo_log = np.zeros(3, dtype=np.float64)
+        # For the log: steps, and the strength of the rule, the guard's load
+        # and the expected-token loss summed over them.
+        self._slo_log_ctrl = np.zeros(4, dtype=np.float64)
         self._apply_slo_policy()
 
     def _pack_slo_weights(self, scale: float = 1.0) -> np.ndarray:
@@ -634,18 +666,21 @@ class AdaptiveVerificationManager:
             self._slo_last_scale = 1.0
 
     def slo_stats(self) -> dict[str, Any]:
+        """The policy in force, and averages over the steps since the last
+        call (which they are reset by): for whoever drives the engine."""
         acc = self._slo_stats_acc
         steps = int(acc[0])
-        out: dict[str, Any] = {"steps": steps}
+        out: dict[str, Any] = {"steps": steps, "policy": dict(self._slo_policy)}
         if steps > 0:
             slo_reqs = max(acc[1], 1.0)
-            loss_n = max(acc[7], 1.0)
             out.update({
                 "lag_pct": float(100.0 * acc[2] / slo_reqs),
                 "ahead_pct": float(100.0 * acc[3] / slo_reqs),
                 "avg_budget": float(acc[4] / steps),
-                "avg_loss_pct": float(100.0 * acc[5] / loss_n),
+                # A step the plain kernel ranks loses nothing.
+                "avg_loss_pct": float(100.0 * acc[5] / steps),
                 "avg_scale": float(acc[6] / steps),
+                "avg_load": float(acc[7] / steps),
                 "sat_ema": float(self._slo_sat_ema),
             })
         acc.fill(0.0)
@@ -653,7 +688,8 @@ class AdaptiveVerificationManager:
 
     def _reload_slo_policy(self) -> None:
         """Follow the policy file. It is read on the engine's critical path:
-        keep it on a local disk."""
+        keep it on a local disk. A file with an unknown key or a bad value is
+        ignored as a whole: the policy stays the one before it."""
         assert self._slo_file is not None
         try:
             mtime = os.stat(self._slo_file).st_mtime
@@ -665,34 +701,31 @@ class AdaptiveVerificationManager:
         try:
             with open(self._slo_file) as f:
                 policy = json.load(f)
-            known = {k: v for k, v in policy.items() if k in SLO_POLICY_DEFAULTS}
-            self._slo_policy = resolve_slo_policy(known, self._slo_config_policy)
-        except (OSError, ValueError, AttributeError) as e:
+            if not isinstance(policy, dict):
+                raise ValueError("not a JSON object")
+            self._slo_policy = resolve_slo_policy(policy, self._slo_config_policy)
+        except (OSError, ValueError, TypeError) as e:
             logger.warning("Adaptive verification: SLO policy file ignored: %r", e)
             return
-        ignored = sorted(set(policy) - set(known))
-        logger.info(
-            "Adaptive verification: SLO policy %s%s",
-            self._slo_policy,
-            f" (unknown keys ignored: {ignored})" if ignored else "",
-        )
+        logger.info("Adaptive verification: SLO policy %s", self._slo_policy)
         self._apply_slo_policy()
 
     def add_request(
-        self, req_idx: int, slo_tpot_ms: float | None = None, prefill_len: int = 0
+        self, req_idx: int, slo_tpot_ms: Any = None, prefill_len: int = 0
     ) -> None:
         self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
         self._pending_resets.append(req_idx)
         self._slo_stale_len[self._stale_idx].np[req_idx] = prefill_len
         self._confidence_probs[req_idx].fill_(1.0)
-        has_slo = slo_tpot_ms is not None and slo_tpot_ms > 0.0
+        tpot = _request_slo_tpot_ms(slo_tpot_ms)
+        has_slo = tpot > 0.0
         if has_slo and not self._slo_one_rank:
             logger.warning_once(
                 "Adaptive verification serves TPOT SLOs with "
                 "tensor_parallel_size=1 only; the requests' SLOs are ignored."
             )
             has_slo = False
-        self._slo_tpot_ms[req_idx] = slo_tpot_ms if has_slo else 0.0
+        self._slo_tpot_ms[req_idx] = tpot if has_slo else 0.0
         self._slo_start_ms[req_idx] = np.nan
         self._slo_start_len[req_idx] = prefill_len
         self._slo_target_len_np[req_idx] = np.nan
@@ -785,7 +818,7 @@ class AdaptiveVerificationManager:
         do_discount = (
             policy["discount_budget"]
             and scale > 1e-3
-            and n_lag >= policy["budget_gate"] * max(n_slo, 1)
+            and n_resc >= policy["budget_gate"] * max(n_slo, 1)
         )
         # Sampled for the loss controller, or else for the statistics.
         need_loss = self._slo_eval_step % (4 if policy["max_loss"] > 0.0 else 16) == 0
@@ -796,8 +829,12 @@ class AdaptiveVerificationManager:
             self._slo_last_eval = (n_slo, n_lag, n_ahead, scale, None, n_resc > 0)
             return None
 
-        eff_wl = 1.0 + scale * (policy["wl"] - 1.0)
-        eff_wd = 1.0 - scale * (1.0 - policy["wd"])
+        # The kernel ranks with the weights it was last sent, whose scale is
+        # within 0.02 of this one: the candidates are ordered with those.
+        sent = self._slo_use_slo_kernel and self._slo_weights is not None
+        kernel_scale = self._slo_last_scale if sent else scale
+        eff_wl = 1.0 + kernel_scale * (policy["wl"] - 1.0)
+        eff_wd = 1.0 - kernel_scale * (1.0 - policy["wd"])
         if policy["prefix_only"]:
             prior_expected = (
                 1.0 + np.cumsum(survival_probability, axis=1) - survival_probability
@@ -1136,9 +1173,8 @@ class AdaptiveVerificationManager:
         if self._slo_active and self._slo_last_eval is not None:
             n_slo, n_lag, n_ahead, scale, slo_expected, has_resc = self._slo_last_eval
             self._slo_last_eval = None
-            step_loss, loss_sample = 0.0, 0.0
+            step_loss = 0.0
             if slo_expected is not None:
-                loss_sample = 1.0
                 # Against the step the plain rule would run: its own budget,
                 # its own order. So a budget the discount shortened counts too.
                 plain_tokens = np.concatenate(
@@ -1168,10 +1204,12 @@ class AdaptiveVerificationManager:
                     elif has_resc and scale >= ctrl - 1e-3:
                         ctrl += p["adapt_lr"] * (1.0 - step_loss / max_loss)
                     self._slo_ctrl_scale = float(np.clip(ctrl, 0.0, 1.0))
+            load = self._slo_sat_ema
             self._slo_stats_acc += (
                 1.0, n_slo, n_lag, n_ahead,
-                draft_budget, step_loss, scale, loss_sample,
+                draft_budget, step_loss, scale, load,
             )
+            self._slo_log_ctrl += (1.0, scale, load, step_loss)
         if model is None and self._slo_seen:
             # Timed for the step period the SLO targets look ahead by.
             self._step_meta = (num_reqs, 0, 0, 0, 0.0, None)
@@ -1221,7 +1259,8 @@ class AdaptiveVerificationManager:
             "samples=%d (%d with prefill) ready=%s rel_err=%.3f theta=%s; period "
             "error over %d decode steps: tables %.1f%% model %.1f%%; ms per "
             "extra token: tables %.4f model %.4f; SLO requests per step %.1f, "
-            "lagging %.2f, ahead %.2f",
+            "lagging %.2f, ahead %.2f; SLO rule strength %.2f, load %.2f, "
+            "expected-token loss %.2f%%",
             int(acc[0]),
             acc[1] / acc[0],
             acc[2] / max(acc[1], 1.0),
@@ -1239,10 +1278,12 @@ class AdaptiveVerificationManager:
             self._slo_log[0] / acc[0],
             self._slo_log[1] / max(self._slo_log[0], 1.0),
             self._slo_log[2] / max(self._slo_log[0], 1.0),
+            *(self._slo_log_ctrl[1:] / max(self._slo_log_ctrl[0], 1.0) * (1, 1, 100)),
         )
         acc.fill(0.0)
         self._log_err.fill(0.0)
         self._slo_log.fill(0.0)
+        self._slo_log_ctrl.fill(0.0)
 
     def compact_batch(
         self,

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SLO-aware allocation of adaptive verification."""
 
+import json
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -143,6 +145,7 @@ def make_manager(need: np.ndarray, policy: dict) -> AdaptiveVerificationManager:
     manager._slo_prev_target_np = manager._slo_target_len_np
     manager._slo_stale_len = [SimpleNamespace(np=np.zeros(num_reqs, dtype=np.int32))]
     manager._slo_log = np.zeros(3)
+    manager._slo_log_ctrl = np.zeros(4)
     # An SLO of 8 ms a token and steps of 10 ms: 1.25 tokens a step.
     manager._slo_tpot_ms = np.where(np.isnan(need), 0.0, 8.0)
     manager._slo_step_ms = 10.0
@@ -350,16 +353,111 @@ def test_lead_steps_sets_how_far_ahead_a_request_is_judged(monkeypatch):
         resolve_slo_policy({"lead_steps": -1.0})
 
 
-def test_slos_are_ignored_on_a_tensor_parallel_group():
-    manager = make_manager(np.full(8, np.nan), {})
+def taking_requests(manager: AdaptiveVerificationManager):
+    """What `add_request` touches besides the state `make_manager` gives."""
     manager._pending_resets = []
     manager._confidence_probs = torch.ones(8, 4)
     manager._slo_start_ms = np.full(8, np.nan)
     manager._slo_start_len = np.zeros(8)
     manager._slo_seen = False
+    manager._slo_one_rank = True
+    return manager
+
+
+def test_slos_are_ignored_on_a_tensor_parallel_group():
+    manager = taking_requests(make_manager(np.full(8, np.nan), {}))
     manager._slo_one_rank = False
     manager.add_request(0, slo_tpot_ms=8.0, prefill_len=5)
     assert manager._slo_tpot_ms[0] == 0.0 and not manager._slo_seen
     manager._slo_one_rank = True
     manager.add_request(0, slo_tpot_ms=8.0, prefill_len=5)
     assert manager._slo_tpot_ms[0] == 8.0 and manager._slo_seen
+
+
+def test_a_request_with_a_bad_slo_value_has_no_slo():
+    manager = taking_requests(make_manager(np.full(8, np.nan), {}))
+    for value in ("abc", True, float("inf"), float("nan"), [8.0], -1.0, 0):
+        manager.add_request(0, slo_tpot_ms=value, prefill_len=5)
+        assert manager._slo_tpot_ms[0] == 0.0 and not manager._slo_seen
+    # A number that came as a string is a number.
+    manager.add_request(0, slo_tpot_ms="8.5", prefill_len=5)
+    assert manager._slo_tpot_ms[0] == 8.5 and manager._slo_seen
+
+
+def test_policy_values_must_be_finite_numbers():
+    for policy in (
+        {"wl": None},
+        {"wl": float("inf")},
+        {"margin": float("nan")},
+        {"max_loss": True},
+        {"wd": "0.5"},
+        {"budget_wd": float("nan")},
+    ):
+        with pytest.raises(ValueError, match="finite number"):
+            resolve_slo_policy(policy)
+
+
+def test_a_policy_file_is_taken_whole_or_not_at_all(tmp_path):
+    manager = make_manager(np.zeros(8), {})
+    manager._slo_config_policy = dict(manager._slo_policy)
+    manager._slo_file = str(tmp_path / "slo.json")
+    manager._slo_file_mtime = -1.0
+
+    def reload(text: str, mtime: int) -> dict:
+        (tmp_path / "slo.json").write_text(text)
+        os.utime(manager._slo_file, (mtime, mtime))
+        manager._reload_slo_policy()
+        return manager._slo_policy
+
+    assert reload(json.dumps({"wl": 3.0}), 1)["wl"] == 3.0
+    # "active" is no key of the policy: the file changes nothing, not even
+    # the keys it spells right, and the rule stays on.
+    policy = reload(json.dumps({"active": False, "wd": 0.8}), 2)
+    assert policy["wl"] == 3.0 and policy["wd"] == 0.5 and policy["enabled"]
+    for mtime, text in enumerate(('{"wl": null}', "[1, 2]", '{"wl": 3'), start=3):
+        assert reload(text, mtime)["wl"] == 3.0
+    assert reload(json.dumps({"enabled": False}), 9)["wl"] == 2.0
+    # Whoever drives the engine can check what it runs.
+    assert manager.slo_stats()["policy"] == manager._slo_policy
+
+
+def test_requests_given_up_do_not_open_the_discount():
+    # One request to rescue, one behind by more than max_need, six ahead.
+    need = np.array([3.0, 31.0] + [-24.0] * 6)
+    policy = {"max_need": 15.0, "budget_gate": 0.2}
+    undiscounted = budget(make_manager(need, policy | {"discount_budget": False}))
+    # One request of eight is short of the gate: the one given up is not counted.
+    assert budget(make_manager(need, policy)) == undiscounted
+    assert budget(make_manager(need, policy | {"budget_gate": 0.1})) < undiscounted
+
+
+def test_budget_is_ordered_with_the_weights_the_kernel_holds():
+    # The lagging request's first draft outranks the other's at wl = 2
+    # (0.8 > 0.798), but not at the 1.99 a scale of 0.99 makes of it.
+    survival = np.cumprod(np.array([[0.4] * 4, [0.798] * 4]), axis=1)
+    valid = np.ones_like(survival, dtype=bool)
+
+    def first(weights) -> float:
+        manager = make_manager(np.array([3.0, 0.0]), {"max_loss": 0.5})
+        manager._slo_ctrl_scale, manager._slo_last_scale = 0.99, 1.0
+        manager._slo_weights = weights
+        expected, _ = manager._discounted_scores(np.arange(2), survival, valid, 8)
+        return float(expected[0])
+
+    # No kernel to agree with: ordered at the scale as it is.
+    assert first(None) == 0.798
+    # The kernel holds the weights of scale 1.0: 0.99 is too close to resend.
+    assert first(object()) == 0.4
+
+
+def test_statistics_average_over_every_step():
+    need = np.array([3.0] * 4 + [-20.0] * 4)
+    manager = make_manager(need, {})
+    for _ in range(3):
+        budget(manager)
+    stats = manager.slo_stats()
+    assert stats["steps"] == 3 and stats["avg_scale"] == 1.0
+    assert stats["avg_load"] == pytest.approx(manager._slo_sat_ema, rel=0.05)
+    assert stats["avg_loss_pct"] > 0.0
+    # Read, they start over.
+    assert manager.slo_stats()["steps"] == 0
