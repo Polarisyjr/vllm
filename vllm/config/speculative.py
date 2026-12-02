@@ -568,13 +568,24 @@ class SpeculativeConfig:
     """How adaptive verification serves requests that carry a TPOT SLO
     (`SamplingParams.extra_args["slo_tpot_ms"]`); keys left out keep their
     defaults. "enabled" (true); ranking: "wl" (2.0) and "wd" (0.5), the
-    weights of the draft tokens of requests behind and ahead of their SLO, and
-    "margin" (10), the tokens a request must be ahead by; budget:
+    weights of the draft tokens of requests behind and ahead of their SLO,
+    "margin" (10), the tokens a request must be ahead by, and "lead_steps"
+    (1.0), the step periods ahead at which a request's pace is judged; budget:
     "discount_budget" (true), "budget_wd" (default: "wd") and "budget_gate"
     (0.1): tokens of requests ahead count less when the budget is sized, while
-    at least that share of the requests is behind. The JSON file named by
-    VLLM_ADAPTIVE_VERIFICATION_SLO_FILE, if set, overrides these while the
-    engine runs."""
+    at least that share of the requests is behind. Optional controls, off by
+    default: "prefix_only" (false) weights only the first draft tokens of a
+    request behind, as many as it needs to be back on pace; "donor_s_min"
+    (1.0) leaves a draft token of a request ahead at full weight while its
+    chance of being accepted is above this; "min_s" (0) and "max_need" (0)
+    leave out draft tokens less likely than this to be accepted and requests
+    behind by more tokens than this; "max_loss" (0) with "adapt_lr" (0.2)
+    weakens the weights to keep the expected tokens per ms of a step within
+    this fraction of a step sized without SLOs; "sat_lo" and "sat_hi" (0)
+    weaken them as the pace the SLOs ask for approaches the pace the engine
+    delivers, from full strength at a ratio of sat_lo to none at sat_hi. The
+    JSON file named by VLLM_ADAPTIVE_VERIFICATION_SLO_FILE, if set, overrides
+    these while the engine runs."""
 
     drafter_endpoint: str | list[str] | None = None
     """"host:port" of a drafter engine (`python -m vllm.v1.drafter.serve`) that

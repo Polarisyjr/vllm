@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     SLO_POLICY_DEFAULTS,
     AdaptiveVerificationManager,
@@ -19,7 +20,11 @@ from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
 NAN = float("nan")
 
 
-def admitted(confidences, need, budget, weights=(2.0, 0.5, 10.0)):
+# wl, wd and margin, and the optional controls off.
+WEIGHTS = (2.0, 0.5, 10.0, 0.0, 0.0, 0.0, 1.0)
+
+
+def admitted(confidences, need, budget, weights=WEIGHTS):
     """Drafts each request gets verified; `need` = tokens it must commit to be
     on pace (NaN: no SLO)."""
     num_reqs, num_steps = len(confidences), len(confidences[0])
@@ -83,7 +88,7 @@ def test_a_request_ahead_of_its_slo_gives_slots_up_while_another_lags():
         4,
         torch.tensor([-20.0, 0.0, 3.0]),
         torch.zeros(3, dtype=torch.int32),
-        torch.tensor((2.0, 0.5, 10.0)),
+        torch.tensor(WEIGHTS),
     )
     assert capacities.tolist() == [2, 2, 0]
 
@@ -117,7 +122,9 @@ def make_manager(need: np.ndarray, policy: dict) -> AdaptiveVerificationManager:
     num_reqs, num_steps = len(need), 4
     manager = AdaptiveVerificationManager.__new__(AdaptiveVerificationManager)
     manager.num_speculative_steps = num_steps
-    manager._stale_confidences = [SimpleNamespace(np=np.full((num_reqs, num_steps), 0.8))]
+    manager._stale_confidences = [
+        SimpleNamespace(np=np.full((num_reqs, num_steps), 0.8))
+    ]
     manager._stale_idx = 0
     manager.req_states = SimpleNamespace(
         req_id_to_index={f"r{i}": i for i in range(num_reqs)},
@@ -140,6 +147,14 @@ def make_manager(need: np.ndarray, policy: dict) -> AdaptiveVerificationManager:
     manager._slo_tpot_ms = np.where(np.isnan(need), 0.0, 8.0)
     manager._slo_step_ms = 10.0
     manager._slo_sat_ema = 0.0
+    manager._slo_ctrl_scale = 1.0
+    manager._slo_last_scale = -1.0
+    manager._slo_use_slo_kernel = manager._slo_active
+    manager._slo_eval_step = 0
+    manager._slo_last_eval = None
+    manager._slo_stats_acc = np.zeros(8)
+    # No device to send the kernel's weights to.
+    manager._slo_weights = None
     manager._update_slo_targets = lambda slots, sampling: None
     return manager
 
@@ -263,9 +278,8 @@ def test_loss_controller_scales_the_rule_down_without_switching_it_off():
     # cap: the controller has to move around the strength where the loss sets in.
     need = np.array([4.0, 4.0] + [-20.0] * 6)
     mgr = make_manager(need, {"wl": 3.0, "wd": 0.4, "max_loss": 0.005, "adapt_lr": 0.2})
-    mgr._stale_confidences = [
-        SimpleNamespace(np=np.array([[0.35] * 4] * 2 + [[0.9] * 4] * 6, dtype=np.float32))
-    ]
+    confidences = np.array([[0.35] * 4] * 2 + [[0.9] * 4] * 6, dtype=np.float32)
+    mgr._stale_confidences = [SimpleNamespace(np=confidences)]
     mgr._slo_ctrl_scale = 1.0
     scales = []
     for _ in range(40):
@@ -314,3 +328,38 @@ def test_guard_backs_off_as_the_slos_ask_for_all_the_pace_there_is():
     assert mgr._slo_sat_ema > 1.1
     with pytest.raises(ValueError, match="sat_lo < sat_hi"):
         resolve_slo_policy({"sat_lo": 0.9, "sat_hi": 0.9})
+
+
+def test_lead_steps_sets_how_far_ahead_a_request_is_judged(monkeypatch):
+    monkeypatch.setattr(adaptive_verification, "async_tensor_h2d", lambda *a, **k: 0)
+    clock = SimpleNamespace(perf_counter=lambda: 100.0)
+    monkeypatch.setattr(adaptive_verification, "time", clock)
+    targets = []
+    for policy in ({}, {"lead_steps": 2.0}):
+        manager = make_manager(np.zeros(1), policy)
+        del manager._update_slo_targets
+        # 80 ms into its decoding, 50 tokens long when that started.
+        manager._slo_start_ms = np.array([100e3 - 80.0])
+        manager._slo_start_len = np.array([50.0])
+        manager._slo_target_len = None
+        manager._update_slo_targets(np.arange(1), np.ones(1, dtype=bool))
+        targets.append(float(manager._slo_target_len_np[0]))
+    # 8 ms a token, steps of 10 ms: on pace one step from now, or two.
+    assert targets == [50.0 + 90.0 / 8.0, 50.0 + 100.0 / 8.0]
+    with pytest.raises(ValueError, match="lead_steps"):
+        resolve_slo_policy({"lead_steps": -1.0})
+
+
+def test_slos_are_ignored_on_a_tensor_parallel_group():
+    manager = make_manager(np.full(8, np.nan), {})
+    manager._pending_resets = []
+    manager._confidence_probs = torch.ones(8, 4)
+    manager._slo_start_ms = np.full(8, np.nan)
+    manager._slo_start_len = np.zeros(8)
+    manager._slo_seen = False
+    manager._slo_one_rank = False
+    manager.add_request(0, slo_tpot_ms=8.0, prefill_len=5)
+    assert manager._slo_tpot_ms[0] == 0.0 and not manager._slo_seen
+    manager._slo_one_rank = True
+    manager.add_request(0, slo_tpot_ms=8.0, prefill_len=5)
+    assert manager._slo_tpot_ms[0] == 8.0 and manager._slo_seen
