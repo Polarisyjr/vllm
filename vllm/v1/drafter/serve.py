@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Run a drafter engine: python -m vllm.v1.drafter.serve --method ... --model ...
 
-Targets reach it with speculative_config = {"method": ..., "model": ...,
-"num_speculative_tokens": ..., "drafter_endpoint": "host:port"}.
+Targets reach it with speculative_config = {"num_speculative_tokens": ...,
+"drafter_endpoint": "host:port"}, without "method" or "model": the engine says
+what it serves.
 """
 
 import argparse
