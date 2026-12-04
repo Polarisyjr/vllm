@@ -54,7 +54,7 @@ from vllm.v1.drafter.protocol import (
     pack_reply,
     packed_step_numel,
 )
-from vllm.v1.drafter.runner import DraftRunner, StepInput
+from vllm.v1.drafter.runner import MAX_ENQUEUED_ROUNDS, DraftRunner, StepInput
 from vllm.v1.drafter.scheduler import Scheduler, Step
 
 logger = init_logger(__name__)
@@ -149,13 +149,22 @@ class DrafterEngine:
                 # starts drafting the moment the payload lands, as it does
                 # for a drafter inside the target. With other steps pending
                 # this could put a landed payload behind one that has not,
-                # so those rounds wait.
-                if self.prelaunch and len(taken) == 1 and len(self.scheduler) == 1:
+                # so those rounds wait. So does a round that would be one
+                # more than the runner's buffers hold: a target whose CPU is
+                # steps ahead of its GPU sends requests faster than their
+                # payloads.
+                gpu_free = self._gpu_free()
+                if (
+                    self.prelaunch
+                    and len(taken) == 1
+                    and len(self.scheduler) == 1
+                    and len(self._rounds) < MAX_ENQUEUED_ROUNDS
+                ):
                     self.scheduler.pop(taken[0].client.id)
                     self.counters.num_prelaunched_rounds += 1
                     self._round(taken)
                     continue
-                steps = self.scheduler.schedule(self._gpu_free())
+                steps = self.scheduler.schedule(gpu_free)
                 if steps:
                     self._round(steps)
         finally:
