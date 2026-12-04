@@ -12,9 +12,10 @@
     client.detach()
 
 Neither call waits on the CPU: the transfers are NCCL operations enqueued on
-CUDA streams. `submit()` sends on the current stream and receives the reply
-on a stream of its own; `collect()` makes the current stream wait for that
-reply, so what is enqueued in between runs while the engine drafts.
+CUDA streams. `submit()` sends the step and receives the reply on the link's
+own stream, behind what the current stream has computed; `collect()` makes
+the current stream wait for that reply, so what is enqueued in between runs
+during the transfer and while the engine drafts.
 `DrafterRouter` (router.py) has the same interface over several engines.
 """
 
@@ -114,7 +115,8 @@ class DrafterClient:
         self._zmq = zmq.Context()
         self._requests: zmq.Socket | None = None
         self._comm: PyNcclCommunicator | None = None
-        # Replies are received here, off the stream that runs the target.
+        # Steps are sent and replies received here, off the stream that runs
+        # the target.
         self._reply_stream: torch.cuda.Stream | None = None
 
     @property
@@ -210,21 +212,34 @@ class DrafterClient:
         reads (`hidden_layers`), none if it reads none.
 
         The request reaches the engine now, ahead of its payload (`step`,
-        protocol.pack_step, and the hidden states), which the current stream
-        sends once it has computed it. The engine takes one step of a client
-        at a time: the payload of the next step is not sent before the reply
-        to this one has landed.
+        protocol.pack_step, and the hidden states), which the link's stream
+        sends once the current stream has computed it. The engine takes one
+        step of a client at a time: the payload of the next step is not sent
+        before the reply to this one has landed.
         """
         assert self._comm is not None and self._requests is not None
         assert self._reply_stream is not None
         request.client_id = self.client_id
         self._requests.send_pyobj(request)
-        self._comm.send(step, dst=ENGINE_RANK)
+        payload = None
         if self.hidden_layers:
             assert hidden is not None, "this engine reads hidden states"
             layers = [hidden[layer] for layer in self.hidden_layers]
-            self._comm.send(torch.cat(layers, dim=-1), dst=ENGINE_RANK)
+            # A copy: the next forward pass overwrites the target's buffers.
+            payload = torch.cat(layers, dim=-1)
+        # The transfer runs on the link's stream, behind what the current
+        # stream has computed. The current stream does not wait for it: when
+        # the drafts are collected later, the next forward pass starts while
+        # this step is still on its way.
+        computed = torch.cuda.Event()
+        computed.record(torch.cuda.current_stream(self.device))
         stream = self._reply_stream
+        stream.wait_event(computed)
+        step.record_stream(stream)
+        self._comm.send(step, dst=ENGINE_RANK, stream=stream)
+        if payload is not None:
+            payload.record_stream(stream)
+            self._comm.send(payload, dst=ENGINE_RANK, stream=stream)
         with torch.cuda.stream(stream):
             reply = torch.empty(
                 (len(request.sessions), 2 * self._k),
