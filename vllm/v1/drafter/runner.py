@@ -57,6 +57,7 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
 from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
@@ -187,6 +188,14 @@ def clip_verdict(
     )
 
 
+# Rounds the engine may have enqueued on the GPU at once (DrafterEngine.run).
+# A round stages its block table writes in UVA buffers that are reused round
+# robin, one buffer per round: with more rounds enqueued than buffers, a round
+# overwrites what an earlier one that has not run yet is going to read, and
+# the sessions of that round lose the KV blocks they were just given.
+MAX_ENQUEUED_ROUNDS = 4
+
+
 class DraftRunner:
     """Interface: `sessions` to open, grow and close sessions, `propose()` to
     draft for a round of steps, `prefill()` to give sessions KV for tokens no
@@ -194,6 +203,7 @@ class DraftRunner:
 
     def __init__(self, config: DrafterConfig):
         self.config = config
+        set_default_max_concurrency(MAX_ENQUEUED_ROUNDS)
         self.method = config.method
         self.k = config.num_speculative_tokens
         self.device = torch.device(config.device)
