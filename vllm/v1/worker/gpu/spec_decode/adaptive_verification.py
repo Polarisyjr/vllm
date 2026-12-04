@@ -644,7 +644,8 @@ class AdaptiveVerificationManager:
         self._drafter_microbatches = max(1, int(drafter_microbatches))
         self._slo_cycle_ms = 0.0
         self._slo_last_seen_ms = np.full(max_num_reqs, np.nan, dtype=np.float64)
-        # Forward passes sized so far, and the last one each request ran in.
+        # Steps whose lengths were published so far (publish_confidences),
+        # and the last one each request decoded in.
         self._slo_pass = 0
         self._slo_last_pass = np.full(max_num_reqs, -2, dtype=np.int64)
         self._slo_log = np.zeros(3, dtype=np.float64)
@@ -805,8 +806,9 @@ class AdaptiveVerificationManager:
             # them current: it is held to the target of this pass, which is
             # what the ranking kernel is about to compare them with. (Held to
             # its last target, a full turn old, it would look ahead of its
-            # pace by the tokens of its last pass.)
-            self._slo_pass += 1
+            # pace by the tokens of its last pass.) A step without drafts
+            # is a pass too: the lengths move on with every step, so the
+            # passes are counted where they are published.
             sat_out = self._slo_last_pass[slots] < self._slo_pass - 1
             held_to = np.where(sat_out & ~np.isnan(held_to), target, held_to)
             self._slo_last_pass[slots[decoding]] = self._slo_pass
@@ -1006,6 +1008,8 @@ class AdaptiveVerificationManager:
 
     def publish_confidences(self) -> None:
         """Advance the double-buffered D2H snapshot of confidences and lengths."""
+        # One more step of the snapshot (see _update_slo_targets).
+        self._slo_pass += 1
         ready_idx = self._stale_idx ^ 1
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()

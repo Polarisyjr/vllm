@@ -1114,6 +1114,19 @@ class SamplingParams(
                 "are not yet supported with speculative decoding."
             )
 
+        # With drafter microbatches the drafts of a step are collected a turn
+        # later, after the scheduler has checked the step against the
+        # grammar: it would check the drafts of the step before.
+        if (
+            speculative_config.drafter_microbatches > 1
+            and self.structured_outputs is not None
+        ):
+            raise VLLMValidationError(
+                "Structured outputs are not yet supported with "
+                "drafter_microbatches > 1.",
+                parameter="structured_outputs",
+            )
+
     def _validate_diffusion(self, model_config: ModelConfig) -> None:
         if not model_config.is_diffusion:
             return

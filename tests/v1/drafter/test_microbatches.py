@@ -11,6 +11,8 @@ import pytest
 import torch
 
 from vllm.config import SpeculativeConfig
+from vllm.exceptions import VLLMValidationError
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.drafter.protocol import pack_reply
@@ -52,6 +54,24 @@ def test_microbatches_config_validation():
         )
 
 
+def test_structured_outputs_are_refused_with_microbatches():
+    """The scheduler checks a step against the grammar before its drafts are
+    collected, so it would check the drafts of the step before."""
+
+    def spec(microbatches):
+        return SpeculativeConfig(
+            num_speculative_tokens=K,
+            drafter_endpoint="host:7700",
+            drafter_microbatches=microbatches,
+        )
+
+    constrained = SamplingParams(structured_outputs=StructuredOutputsParams(regex="a+"))
+    with pytest.raises(VLLMValidationError, match="drafter_microbatches"):
+        constrained._validate_spec_decode(spec(2))
+    constrained._validate_spec_decode(spec(1))
+    SamplingParams()._validate_spec_decode(spec(2))
+
+
 # ------------------------------------------------------------ AsyncScheduler
 
 
@@ -70,7 +90,6 @@ def _fake_request(req_id: str, is_prefill_chunk: bool = False):
 def _fake_async_scheduler(num_groups: int = 2):
     sched = AsyncScheduler.__new__(AsyncScheduler)
     sched.num_drafter_groups = num_groups
-    sched.decode_stagger = num_groups
     sched.use_v2_model_runner = True
     sched.num_sampled_tokens_per_step = 1
     sched._spec_token_placeholders = [-1] * K
@@ -151,6 +170,26 @@ def test_requests_split_evenly_and_rebalance_when_a_group_drains(monkeypatch):
     b0 = _step_scheduler(sched)
     b1 = _step_scheduler(sched)
     assert len(b0) == 2 and len(b1) == 2 and set(b0).isdisjoint(b1)
+
+
+@pytest.mark.parametrize("first_step", [1, 2, 3, 4])
+@pytest.mark.parametrize("num_reqs", [2, 3, 8])
+def test_requests_that_start_together_split_evenly(monkeypatch, first_step, num_reqs):
+    """Whatever the step in which the first requests start to decode, the
+    request that finds nobody decoding runs as the group of the next step and
+    the others line up against it: no pass with everybody, no empty pass."""
+    monkeypatch.setattr(Scheduler, "_update_after_schedule", lambda self, out: None)
+    sched = _fake_async_scheduler(num_groups=2)
+    sched.current_step = first_step - 1
+    reqs = [_fake_request(f"r{i}", is_prefill_chunk=True) for i in range(num_reqs)]
+    sched.requests = {r.request_id: r for r in reqs}
+    sched.running = list(reqs)
+
+    assert len(_step_scheduler(sched)) == num_reqs  # the last prefill chunks
+    for _ in range(3):
+        a, b = _step_scheduler(sched), _step_scheduler(sched)
+        assert set(a).isdisjoint(b) and len(a) + len(b) == num_reqs
+        assert abs(len(a) - len(b)) <= 1
 
 
 # --------------------------------------------------------- collect_drafts + AV
@@ -322,6 +361,7 @@ def test_slo_holds_a_group_to_the_target_of_its_own_pass(monkeypatch):
 
     def size(slots, at_ms):
         clock[0] = 1.0 + at_ms / 1e3
+        mgr._slo_pass += 1  # publish_confidences, once per step
         slots = np.array(slots)
         mgr._update_slo_targets(slots, np.ones(len(slots), dtype=bool))
         return mgr._slo_prev_target_np[slots], mgr._slo_target_len_np[slots].copy()
@@ -339,3 +379,8 @@ def test_slo_holds_a_group_to_the_target_of_its_own_pass(monkeypatch):
     # are a pass old and it is held to its target of that pass.
     held, later = size([0, 1], 30)
     assert held[0] == pytest.approx(now_a[0]) and later[0] > now_a[0]
+    # A step with prefill only: nothing is sized, the lengths are published.
+    # Request 0 did not decode in it, so its lengths are current again.
+    mgr._slo_pass += 1
+    held, after = size([0], 50)
+    assert held[0] == pytest.approx(after[0]) and after[0] > later[0]

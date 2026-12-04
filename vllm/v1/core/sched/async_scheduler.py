@@ -29,13 +29,13 @@ class AsyncScheduler(Scheduler):
         self.num_drafter_groups = 1
         if spec is not None and spec.drafter_endpoint:
             self.num_drafter_groups = spec.drafter_microbatches
-        if self.num_drafter_groups > 1:
-            if self.pp_size > 1 or not self.use_v2_model_runner:
-                raise NotImplementedError(
-                    "drafter_microbatches > 1 requires pipeline_parallel_size=1 "
-                    "and the V2 model runner."
-                )
-            self.decode_stagger = self.num_drafter_groups
+        if self.num_drafter_groups > 1 and (
+            self.pp_size > 1 or not self.use_v2_model_runner
+        ):
+            raise NotImplementedError(
+                "drafter_microbatches > 1 requires pipeline_parallel_size=1 "
+                "and the V2 model runner."
+            )
 
     def _drafter_group_sizes(self) -> list[int]:
         sizes = [0] * self.num_drafter_groups
@@ -51,13 +51,16 @@ class AsyncScheduler(Scheduler):
         """Assign a newly decoding request to the smallest microbatch group."""
         num_groups = self.num_drafter_groups
         sizes = self._drafter_group_sizes()
-        group = min(range(num_groups), key=sizes.__getitem__)
-        request.drafter_group = group
-        if sum(sizes) == 0:
-            # Alone in decode: run on the very next step without an empty bubble.
-            request.next_decode_eligible_step = self.current_step + 1
-            return
         step = self.current_step + 1
+        if sum(sizes) == 0:
+            # Nobody is decoding: run in the very next step, without an empty
+            # bubble, as the group whose turn that step is. (As any other
+            # group, the requests that join in the same step would be lined
+            # up against a group that runs out of turn.)
+            group = step % num_groups
+        else:
+            group = min(range(num_groups), key=sizes.__getitem__)
+        request.drafter_group = group
         request.next_decode_eligible_step = step + (group - step) % num_groups
 
     def _rebalance_drafter_groups(self, scheduled_decode_reqs: list[Request]) -> None:
