@@ -679,6 +679,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slo_policy=getattr(
                 self.speculative_config, "adaptive_verification_slo", None
             ),
+            drafter_microbatches=getattr(
+                self.speculative_config, "drafter_microbatches", 1
+            ),
         )
 
         self.block_tables = BlockTables(
@@ -1727,6 +1730,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
             self.block_tables.apply_staged_writes()
+            if isinstance(self.speculator, RemoteSpeculator):
+                self.speculator.collect_drafts(
+                    [
+                        self.req_states.req_id_to_index[req_id]
+                        for req_id in scheduler_output.num_scheduled_tokens
+                    ],
+                    self.req_states.draft_tokens,
+                    self.adaptive_verification,
+                )
             if self.aux_output_connector is not None:
                 # Register this step before the GPU forward.
                 self.aux_output_connector.begin_step(
@@ -2256,13 +2268,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync=dp_sync,
                     mm_inputs=mm_inputs,
                 )
-            if num_spec_tokens < self.num_speculative_steps:
-                draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
-            if self.adaptive_verification is not None:
-                self.adaptive_verification.record_confidences(
-                    self.speculator.draft_token_confidence_probs, input_batch
-                )
+            if draft_tokens is not None:
+                if num_spec_tokens < self.num_speculative_steps:
+                    draft_tokens[:, num_spec_tokens:] = -1
+                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+                if self.adaptive_verification is not None:
+                    self.adaptive_verification.record_confidences(
+                        self.speculator.draft_token_confidence_probs, input_batch
+                    )
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does

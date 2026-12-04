@@ -21,6 +21,81 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.pp_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        # Cross-batch drafter microbatches: decoding requests are partitioned
+        # into `num_drafter_groups` groups that take turns in the forward passes
+        # (aligned to `current_step % num_drafter_groups`), so the drafts of one
+        # group are computed while the other groups verify.
+        spec = self.vllm_config.speculative_config
+        self.num_drafter_groups = 1
+        if spec is not None and spec.drafter_endpoint:
+            self.num_drafter_groups = spec.drafter_microbatches
+        if self.num_drafter_groups > 1:
+            if self.pp_size > 1 or not self.use_v2_model_runner:
+                raise NotImplementedError(
+                    "drafter_microbatches > 1 requires pipeline_parallel_size=1 "
+                    "and the V2 model runner."
+                )
+            self.decode_stagger = self.num_drafter_groups
+
+    def _drafter_group_sizes(self) -> list[int]:
+        sizes = [0] * self.num_drafter_groups
+        for req in self.running:
+            if req.is_prefill_chunk:
+                continue
+            group = req.drafter_group
+            if group is not None:
+                sizes[group] += 1
+        return sizes
+
+    def _join_drafter_group(self, request: Request) -> None:
+        """Assign a newly decoding request to the smallest microbatch group."""
+        num_groups = self.num_drafter_groups
+        sizes = self._drafter_group_sizes()
+        group = min(range(num_groups), key=sizes.__getitem__)
+        request.drafter_group = group
+        if sum(sizes) == 0:
+            # Alone in decode: run on the very next step without an empty bubble.
+            request.next_decode_eligible_step = self.current_step + 1
+            return
+        step = self.current_step + 1
+        request.next_decode_eligible_step = step + (group - step) % num_groups
+
+    def _rebalance_drafter_groups(self, scheduled_decode_reqs: list[Request]) -> None:
+        """Keep microbatch sizes within 1 request of each other as requests
+        finish unevenly."""
+        if not scheduled_decode_reqs:
+            return
+        num_groups = self.num_drafter_groups
+        sizes = self._drafter_group_sizes()
+        if sum(sizes) < num_groups:
+            for req in scheduled_decode_reqs:
+                req.next_decode_eligible_step = self.current_step + 1
+            return
+        here = self.current_step % num_groups
+        while True:
+            smallest = min(range(num_groups), key=sizes.__getitem__)
+            if sizes[here] - sizes[smallest] < 2 or not scheduled_decode_reqs:
+                break
+            req = scheduled_decode_reqs.pop()
+            req.drafter_group = smallest
+            base = self.current_step + num_groups
+            req.next_decode_eligible_step = base + (smallest - base) % num_groups
+            sizes[here] -= 1
+            sizes[smallest] += 1
+
+    def _preempt_request(
+        self, request: Request, timestamp: float, drop_stale_output: bool = False
+    ) -> None:
+        request.drafter_group = None
+        request.next_decode_eligible_step = 0
+        super()._preempt_request(request, timestamp, drop_stale_output)
+
+    def _handle_stopped_request(self, request: Request) -> bool:
+        finished = super()._handle_stopped_request(request)
+        if not finished:
+            request.drafter_group = None
+            request.next_decode_eligible_step = 0
+        return finished
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
@@ -29,6 +104,7 @@ class AsyncScheduler(Scheduler):
         self._spec_token_placeholders = [
             -1
         ] * scheduler_output.num_spec_tokens_to_schedule
+        continuing_decode_reqs: list[Request] = []
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
             if request.is_prefill_chunk:
@@ -50,11 +126,25 @@ class AsyncScheduler(Scheduler):
             request.spec_token_ids = self._spec_token_placeholders
 
             if self.use_v2_model_runner:
-                # Set the next step index in which this request is eligible to be
-                # scheduled for decode (for PP microbatching).
-                request.next_decode_eligible_step = (
-                    self.current_step + self.decode_stagger
-                )
+                if self.num_drafter_groups > 1:
+                    if request.drafter_group is None:
+                        self._join_drafter_group(request)
+                    else:
+                        request.drafter_group = (
+                            self.current_step % self.num_drafter_groups
+                        )
+                        request.next_decode_eligible_step = (
+                            self.current_step + self.num_drafter_groups
+                        )
+                        continuing_decode_reqs.append(request)
+                else:
+                    # Set the next step index in which this request is eligible to be
+                    # scheduled for decode (for PP microbatching).
+                    request.next_decode_eligible_step = (
+                        self.current_step + self.decode_stagger
+                    )
+        if self.use_v2_model_runner and self.num_drafter_groups > 1:
+            self._rebalance_drafter_groups(continuing_decode_reqs)
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False

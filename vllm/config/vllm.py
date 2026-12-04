@@ -1642,6 +1642,19 @@ class VllmConfig:
             else:
                 self.scheduler_config.async_scheduling = True
 
+        if (
+            self.speculative_config is not None
+            and self.speculative_config.drafter_microbatches > 1
+        ):
+            if not self.scheduler_config.async_scheduling:
+                raise ValueError(
+                    "drafter_microbatches > 1 requires async_scheduling=True."
+                )
+            if self.parallel_config.pipeline_parallel_size > 1:
+                raise NotImplementedError(
+                    "drafter_microbatches > 1 does not support pipeline parallelism."
+                )
+
         if self.parallel_config.disable_nccl_for_dp_synchronization is None:
             if self.scheduler_config.async_scheduling:
                 if self.parallel_config.data_parallel_size > 1 and (

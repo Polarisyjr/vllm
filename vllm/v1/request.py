@@ -176,6 +176,10 @@ class Request:
         # so the worker's broadcast slot ring stays consistent.
         self.next_decode_eligible_step = 0
 
+        # Drafter microbatches (`drafter_microbatches` > 1): the group this
+        # request decodes with, None until its first decode step.
+        self.drafter_group: int | None = None
+
         # Seq of the most recent step this request was scheduled in; fences
         # deferred block freeing (see Scheduler._free_request_blocks).
         self.last_sched_seq = 0

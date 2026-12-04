@@ -502,6 +502,11 @@ class AdaptiveVerificationManager:
     _rate_objective = False
     _rate_step_ms = 0.0
     _log_interval = 0
+    _drafter_microbatches = 1
+    _slo_cycle_ms = 0.0
+    _slo_last_seen_ms: np.ndarray | None = None
+    _slo_pass = 0
+    _slo_last_pass: np.ndarray | None = None
     # SLO-aware allocation is off until a request brings an SLO.
     _slo_seen = False
     _slo_active = False
@@ -515,6 +520,7 @@ class AdaptiveVerificationManager:
         cost_model: str = "profile",
         objective: str = "step",
         slo_policy: dict[str, Any] | None = None,
+        drafter_microbatches: int = 1,
     ):
         self.req_states = req_states
         self.num_speculative_steps = req_states.num_speculative_steps
@@ -612,7 +618,8 @@ class AdaptiveVerificationManager:
         self._slo_start_ms = np.full(max_num_reqs, np.nan, dtype=np.float64)
         self._slo_start_len = np.zeros(max_num_reqs, dtype=np.float64)
         self._slo_target_len_np = np.full(max_num_reqs, np.nan, dtype=np.float32)
-        # The targets of the step before: what the stale lengths are held to.
+        # The targets the stale lengths are held to: those of the step before,
+        # or with drafter microbatches see _update_slo_targets.
         self._slo_prev_target_np = np.full(max_num_reqs, np.nan, dtype=np.float32)
         self._slo_target_len = torch.full(
             (max_num_reqs,), float("nan"), dtype=torch.float32, device=device
@@ -631,8 +638,15 @@ class AdaptiveVerificationManager:
             CpuGpuBuffer(max_num_reqs, dtype=torch.int32, device=device)
             for _ in range(2)
         ]
-        # Period of a step, smoothed.
+        # Period of a step, smoothed, and the inter-pass cycle of one request
+        # (longer than a step when microbatches take turns).
         self._slo_step_ms = 10.0
+        self._drafter_microbatches = max(1, int(drafter_microbatches))
+        self._slo_cycle_ms = 0.0
+        self._slo_last_seen_ms = np.full(max_num_reqs, np.nan, dtype=np.float64)
+        # Forward passes sized so far, and the last one each request ran in.
+        self._slo_pass = 0
+        self._slo_last_pass = np.full(max_num_reqs, -2, dtype=np.int64)
         self._slo_log = np.zeros(3, dtype=np.float64)
         # For the log: steps, and the strength of the rule, the guard's load
         # and the expected-token loss summed over them.
@@ -730,9 +744,21 @@ class AdaptiveVerificationManager:
         self._slo_start_len[req_idx] = prefill_len
         self._slo_target_len_np[req_idx] = np.nan
         self._slo_prev_target_np[req_idx] = np.nan
+        if self._slo_last_pass is not None:
+            self._slo_last_pass[req_idx] = -2
+        if self._slo_last_seen_ms is not None:
+            self._slo_last_seen_ms[req_idx] = np.nan
         if has_slo and not self._slo_seen:
             self._slo_seen = True
             self._apply_slo_policy()
+
+    def _request_cycle_ms(self) -> float:
+        """Expected ms between consecutive passes of the same request."""
+        if self._drafter_microbatches <= 1:
+            return self._slo_step_ms
+        if self._slo_cycle_ms > 0.0:
+            return self._slo_cycle_ms
+        return self._drafter_microbatches * self._slo_step_ms
 
     def _update_slo_targets(self, slots: np.ndarray, decoding: np.ndarray) -> None:
         """Refresh the length each request of the step needs to be on pace.
@@ -743,9 +769,22 @@ class AdaptiveVerificationManager:
             if self._slo_step % _SLO_RELOAD_STEPS == 0:
                 self._reload_slo_policy()
             self._slo_step += 1
+        now = time.perf_counter() * 1e3
+        if self._drafter_microbatches > 1 and self._slo_last_seen_ms is not None:
+            dec_slots = slots[decoding]
+            if dec_slots.size:
+                prev = self._slo_last_seen_ms[dec_slots]
+                gaps = now - prev[np.isfinite(prev)]
+                gaps = gaps[(gaps > 0.0) & (gaps < 1e3)]
+                if gaps.size:
+                    obs = float(gaps.mean())
+                    if self._slo_cycle_ms <= 0.0:
+                        self._slo_cycle_ms = obs
+                    else:
+                        self._slo_cycle_ms += 0.1 * (obs - self._slo_cycle_ms)
+                self._slo_last_seen_ms[dec_slots] = now
         if not self._slo_active:
             return
-        now = time.perf_counter() * 1e3
         tpot = self._slo_tpot_ms[slots]
         start = self._slo_start_ms[slots]
         starting = decoding & (tpot > 0.0) & np.isnan(start)
@@ -753,11 +792,25 @@ class AdaptiveVerificationManager:
             start[starting] = now
             self._slo_start_ms[slots[starting]] = now
             self._slo_start_len[slots[starting]] += 1.0
-        end = now + self._slo_policy["lead_steps"] * self._slo_step_ms
+        end = now + self._slo_policy["lead_steps"] * self._request_cycle_ms()
         with np.errstate(divide="ignore", invalid="ignore"):
             target = (end - start) / tpot + self._slo_start_len[slots]
         target[tpot <= 0.0] = np.nan
-        self._slo_prev_target_np[slots] = self._slo_target_len_np[slots]
+        held_to = self._slo_target_len_np[slots]
+        if self._drafter_microbatches > 1 and self._slo_last_pass is not None:
+            # With microbatches the lengths the CPU has are the ones the GPU
+            # had when the pass before this one began. A request that ran in
+            # that pass has them one pass old and is held to its target of
+            # then, as without microbatches. One that sat that pass out has
+            # them current: it is held to the target of this pass, which is
+            # what the ranking kernel is about to compare them with. (Held to
+            # its last target, a full turn old, it would look ahead of its
+            # pace by the tokens of its last pass.)
+            self._slo_pass += 1
+            sat_out = self._slo_last_pass[slots] < self._slo_pass - 1
+            held_to = np.where(sat_out & ~np.isnan(held_to), target, held_to)
+            self._slo_last_pass[slots[decoding]] = self._slo_pass
+        self._slo_prev_target_np[slots] = held_to
         self._slo_target_len_np[slots] = target
         async_tensor_h2d(self._slo_target_len_np, out=self._slo_target_len)
 
@@ -945,12 +998,14 @@ class AdaptiveVerificationManager:
         )
         logger.debug("DSpark cost tables: %s", self.cost_tables)
 
-    def record_confidences(
-        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+    def update_slot_confidences(
+        self, idx_mapping: torch.Tensor, confidence_probs: torch.Tensor
     ) -> None:
-        """Publish this step's raw confidences for the ranking kernel and start
-        copying them to the CPU, where a later step's budget reads them."""
-        num_reqs = input_batch.num_reqs
+        """Write fresh draft confidences for `idx_mapping` on the device."""
+        self._confidence_probs[idx_mapping] = confidence_probs
+
+    def publish_confidences(self) -> None:
+        """Advance the double-buffered D2H snapshot of confidences and lengths."""
         ready_idx = self._stale_idx ^ 1
         with gpu_sync_allowed():
             self._copy_events[ready_idx].synchronize()
@@ -964,7 +1019,6 @@ class AdaptiveVerificationManager:
         # slot they were reading before.
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
-        self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
         len_slot = self._slo_stale_len[write_idx] if self._slo_seen else None
@@ -978,6 +1032,16 @@ class AdaptiveVerificationManager:
             if len_slot is not None:
                 len_slot.copy_to_cpu()
             self._copy_events[write_idx].record()
+
+    def record_confidences(
+        self, confidence_probs: torch.Tensor, input_batch: "InputBatch"
+    ) -> None:
+        """Publish this step's raw confidences for the ranking kernel and start
+        copying them to the CPU, where a later step's budget reads them."""
+        self.update_slot_confidences(
+            input_batch.idx_mapping, confidence_probs[: input_batch.num_reqs]
+        )
+        self.publish_confidences()
 
     def on_forward_start(self) -> None:
         """A step's forward pass is about to be queued: time the step that
@@ -1161,7 +1225,7 @@ class AdaptiveVerificationManager:
             tpot = self._slo_tpot_ms[slots]
             paced = sampling & (tpot > 0.0)
             if paced.any():
-                asked = float((self._slo_step_ms / tpot[paced]).mean())
+                asked = float((self._request_cycle_ms() / tpot[paced]).mean())
                 given = float(
                     num_tokens_to_estimated_accepted_tokens[draft_budget]
                 ) / max(num_sampling_requests, 1)
@@ -1409,6 +1473,7 @@ def maybe_create_adaptive_verification_manager(
     cost_model: str = "profile",
     objective: str = "step",
     slo_policy: dict[str, Any] | None = None,
+    drafter_microbatches: int = 1,
 ) -> AdaptiveVerificationManager | None:
     if not enable_adaptive_verification:
         return None
@@ -1460,4 +1525,5 @@ def maybe_create_adaptive_verification_manager(
         cost_model=cost_model,
         objective=objective,
         slo_policy=slo_policy,
+        drafter_microbatches=drafter_microbatches,
     )

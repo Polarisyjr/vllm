@@ -14,7 +14,8 @@ waits for the drafters and async scheduling keeps running a step ahead.
 
 import os
 import socket
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -25,6 +26,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEagle3, supports_eagle3
 from vllm.sampling_params import SamplingParams
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.drafter.protocol import (
     Attach,
     DrafterInfo,
@@ -33,10 +35,15 @@ from vllm.v1.drafter.protocol import (
     pack_step,
     unpack_reply,
 )
-from vllm.v1.drafter.router import DrafterRouter
+from vllm.v1.drafter.router import DrafterRouter, PendingDrafts
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+        AdaptiveVerificationManager,
+    )
 
 logger = init_logger(__name__)
 
@@ -47,6 +54,25 @@ DRAFTER_ARG = "drafter"
 # The number of tokens to draft for the request, at most; without it as many
 # as its engine drafts.
 DRAFT_TOKENS_ARG = "draft_tokens"
+
+
+@dataclass
+class _Submitted:
+    """A step whose drafts were requested and have not been collected yet."""
+
+    pending: PendingDrafts
+    num_spec_tokens: int
+    # Session slot per row in the reply, and whether that slot still holds the
+    # same request (cleared when the slot is freed before collection).
+    sessions: list[int]
+    live: list[bool]
+
+    def forget(self, session: int) -> None:
+        """The slot was freed or given to another request: the drafts this
+        step will bring for it belong to nobody."""
+        for i, s in enumerate(self.sessions):
+            if s == session:
+                self.live[i] = False
 
 
 class RemoteSpeculator(BaseSpeculator):
@@ -62,6 +88,10 @@ class RemoteSpeculator(BaseSpeculator):
             raise NotImplementedError("drafter_endpoint with tensor parallelism")
         self.speculative_config = spec
         self.num_speculative_steps = spec.num_speculative_tokens
+        # With microbatches (`drafter_microbatches > 1`), `propose()` only
+        # submits a step; `collect_drafts()` receives its reply when its
+        # requests take their next turn.
+        self.deferred = spec.drafter_microbatches > 1
         max_num_reqs = vllm_config.scheduler_config.max_num_seqs
 
         # What the model runner reads on a local speculator.
@@ -92,6 +122,7 @@ class RemoteSpeculator(BaseSpeculator):
         self._prefixes: dict[int, list[int]] = {}
         # Request slot -> its DRAFT_TOKENS_ARG.
         self._draft_tokens: dict[int, int] = {}
+        self._submitted: list[_Submitted] = []
         # See `on_step_sized`.
         self._sized: tuple[torch.Tensor, torch.cuda.Event] | None = None
         self._readback_stream: torch.cuda.Stream | None = None
@@ -173,6 +204,8 @@ class RemoteSpeculator(BaseSpeculator):
         sampling_params: SamplingParams | None,
     ) -> None:
         """A request entered the batch, `num_computed_tokens` into its prompt."""
+        for sub in self._submitted:
+            sub.forget(req_index)
         args = (sampling_params and sampling_params.extra_args) or {}
         self.drafters.open(req_index, args.get(DRAFTER_ARG))
         self._draft_tokens.pop(req_index, None)
@@ -190,9 +223,70 @@ class RemoteSpeculator(BaseSpeculator):
 
     def on_request_removed(self, req_index: int) -> None:
         """The model runner freed a request slot: the engine may drop its KV."""
+        for sub in self._submitted:
+            sub.forget(req_index)
         self._prefixes.pop(req_index, None)
         self._draft_tokens.pop(req_index, None)
         self.drafters.release([req_index])
+
+    def collect_drafts(
+        self,
+        running_slots: list[int],
+        draft_tokens: torch.Tensor,
+        adaptive_verification: "AdaptiveVerificationManager | None" = None,
+    ) -> None:
+        """Receive any pending replies needed by `running_slots` (plus any
+        older replies ahead of them on the wire, in strict submit order) and
+        deposit their live rows into `draft_tokens` and adaptive verification."""
+        if not self.deferred:
+            return
+        if self._submitted:
+            running = set(running_slots)
+            upto = -1
+            for idx, sub in enumerate(self._submitted):
+                has_running = any(
+                    s in running and ok for s, ok in zip(sub.sessions, sub.live)
+                )
+                if has_running:
+                    upto = idx
+                elif idx == upto + 1 and not any(sub.live):
+                    # Drain leading replies whose requests have all finished so
+                    # they do not linger on the wire (e.g. after warmup).
+                    upto = idx
+            k = self.num_speculative_steps
+            for sub in self._submitted[: upto + 1]:
+                drafts, confidences = unpack_reply(
+                    self.drafters.collect(sub.pending), k
+                )
+                if all(sub.live):
+                    rows = async_tensor_h2d(
+                        np.asarray(sub.sessions, dtype=np.int64),
+                        device=self.device,
+                    )
+                    valid_drafts, valid_confs = drafts, confidences
+                else:
+                    keep = [i for i, ok in enumerate(sub.live) if ok]
+                    if not keep:
+                        continue
+                    keep_t = async_tensor_h2d(
+                        np.asarray(keep, dtype=np.int64), device=self.device
+                    )
+                    rows = async_tensor_h2d(
+                        np.asarray([sub.sessions[i] for i in keep], dtype=np.int64),
+                        device=self.device,
+                    )
+                    valid_drafts = drafts[keep_t]
+                    valid_confs = confidences[keep_t]
+                valid_drafts = valid_drafts.to(torch.int64)
+                if sub.num_spec_tokens < k:
+                    valid_drafts[:, sub.num_spec_tokens :] = -1
+                draft_tokens[rows] = valid_drafts
+                if adaptive_verification is not None:
+                    adaptive_verification.update_slot_confidences(rows, valid_confs)
+            if upto >= 0:
+                self._submitted = self._submitted[upto + 1 :]
+        if running_slots and adaptive_verification is not None:
+            adaptive_verification.publish_confidences()
 
     def on_step_sized(self, query_start_loc: torch.Tensor) -> None:
         """Adaptive verification has enqueued the sizing of the next step's
@@ -214,6 +308,7 @@ class RemoteSpeculator(BaseSpeculator):
             return query_start_loc[: num_reqs + 1].cpu().numpy()
 
     def shutdown(self) -> None:
+        self._submitted.clear()
         self.drafters.detach()
 
     def propose(
@@ -297,7 +392,13 @@ class RemoteSpeculator(BaseSpeculator):
             last_sampled.view(-1)[idx],
             next_prefill_tokens[0][idx],
         )
+        spec_tokens = k if num_speculative_tokens is None else num_speculative_tokens
         pending = self.drafters.submit(request, step, hidden)
+        if self.deferred:
+            self._submitted.append(
+                _Submitted(pending, spec_tokens, sessions, [True] * b)
+            )
+            return None  # type: ignore[return-value]
         drafts, confidences = unpack_reply(self.drafters.collect(pending), k)
         # In batch order, as a local speculator leaves them.
         self.draft_token_confidence_probs[:b] = confidences

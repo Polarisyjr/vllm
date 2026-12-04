@@ -69,6 +69,7 @@ def test_request_names_its_draft_tokens():
         ),
         _draft_tokens={},
         _prefixes={},
+        _submitted=[],
     )
 
     def add(slot, **extra_args):

@@ -605,6 +605,13 @@ class SpeculativeConfig:
     up, an answer to a status query) after which this target gives up and
     exits. The target cannot go on without the engine: its next forward pass
     is already queued behind the engine's answer. 0 waits forever."""
+    drafter_microbatches: int = 1
+    """With a drafter endpoint: split the decoding requests into this many
+    groups that take turns in the target's forward passes. A group's drafts
+    are requested when its pass finishes and collected when its turn comes
+    again, so the drafter works on one group while the target verifies the
+    others. 1: every request runs in every pass and the target waits for its
+    drafts."""
     drafter_priority: int = 0
     """Priority of this target's steps at a drafter engine that runs the
     "priority" scheduling policy: when a round cannot hold every waiting step,
@@ -1193,6 +1200,10 @@ class SpeculativeConfig:
             self.method = self.model = "remote"
         elif self.method == "remote":
             raise ValueError("method='remote' requires drafter_endpoint.")
+        if self.drafter_microbatches < 1:
+            raise ValueError("drafter_microbatches must be >= 1.")
+        if self.drafter_microbatches > 1 and not self.drafter_endpoint:
+            raise ValueError("drafter_microbatches > 1 requires drafter_endpoint.")
 
         # infer method from user args
         if self.method is None and SpeculativeConfig._is_custom_proposer_path(
